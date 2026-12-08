@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """每日日本五大滑雪場雪況擷取腳本（純 Python 標準函式庫，免安裝第三方套件）。
 
-優先抓取 5 座滑雪場官網並交叉比對 SURF&SNOW，輸出結構化 JSON 至 data/snow_report.json。
+優先抓取 5 座滑雪場官網並交叉比對 SURF&SNOW（同時解析天氣頁 we.htm 與概覽頁 s.htm），
+結合標準庫 HTML DOM 鍵值擷取器與容忍雙語副標的正規匹配，輸出結構化 JSON 至 data/snow_report.json。
 """
 
 from __future__ import annotations
@@ -9,11 +10,11 @@ from __future__ import annotations
 import datetime
 import html
 import json
-import os
 import re
 import ssl
 import urllib.error
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,10 @@ RESORTS: list[dict[str, Any]] = [
             "https://www.kamui-skilinks.com/today/",
             "https://www.kamui-skilinks.com/",
         ],
-        "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0604s.htm",
+        "surfSnowUrls": [
+            "https://surfsnow.jp/guide/htm/r0604we.htm",
+            "https://surfsnow.jp/guide/htm/r0604s.htm",
+        ],
     },
     {
         "id": "furano",
@@ -48,7 +52,10 @@ RESORTS: list[dict[str, Any]] = [
             "https://www.princehotels.co.jp/ski/furano/winter/",
             "https://furapuri.com/ski/",
         ],
-        "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0118s.htm",
+        "surfSnowUrls": [
+            "https://surfsnow.jp/guide/htm/r0118we.htm",
+            "https://surfsnow.jp/guide/htm/r0118s.htm",
+        ],
     },
     {
         "id": "kokusai",
@@ -61,7 +68,10 @@ RESORTS: list[dict[str, Any]] = [
             "https://www.sapporo-kokusai.jp/",
             "https://www.sapporo-kokusai.jp/slopes/",
         ],
-        "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0602we.htm",
+        "surfSnowUrls": [
+            "https://surfsnow.jp/guide/htm/r0602we.htm",
+            "https://surfsnow.jp/guide/htm/r0602s.htm",
+        ],
     },
     {
         "id": "madarao",
@@ -74,7 +84,10 @@ RESORTS: list[dict[str, Any]] = [
             "https://www.madarao.jp/ski/conditions",
             "https://www.madarao.jp/ski",
         ],
-        "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0202s.htm",
+        "surfSnowUrls": [
+            "https://surfsnow.jp/guide/htm/r0202we.htm",
+            "https://surfsnow.jp/guide/htm/r0202s.htm",
+        ],
     },
     {
         "id": "nozawa",
@@ -88,22 +101,191 @@ RESORTS: list[dict[str, Any]] = [
             "https://nozawaski.com/winter/course/",
             "https://nozawaski.com/winter/lift_price/lift_time/",
         ],
-        "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0028s.htm",
+        "surfSnowUrls": [
+            "https://surfsnow.jp/guide/htm/r0028we.htm",
+            "https://surfsnow.jp/guide/htm/r0028s.htm",
+        ],
     },
 ]
 
-SNOW_QUALITY_MAP: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"極上パウダースノー|極上パウダー", re.I), "極致粉雪"),
-    (re.compile(r"パウダースノー|パウダー|Powder", re.I), "粉雪"),
-    (re.compile(r"新雪", re.I), "新雪"),
-    (re.compile(r"非圧雪", re.I), "非壓雪"),
-    (re.compile(r"圧雪", re.I), "壓雪"),
-    (re.compile(r"締まった雪|締雪", re.I), "紮實雪"),
-    (re.compile(r"湿雪|湿り雪|重い雪", re.I), "濕雪"),
-    (re.compile(r"ザラメ|シャバ雪|春雪", re.I), "粗粒雪／春雪"),
-    (re.compile(r"アイスバーン|硬雪|ガリガリ", re.I), "硬雪・結冰"),
-    (re.compile(r"人工雪", re.I), "人工雪"),
+# 嚴格雪質白名單（優先長詞匹配），徹底排除標題「雪質」或氣溫數字誤填
+SNOW_QUALITY_RULES: list[tuple[str, str]] = [
+    ("極上パウダースノー", "極致粉雪"),
+    ("極上パウダー", "極致粉雪"),
+    ("パウダースノー", "粉雪"),
+    ("パウダー", "粉雪"),
+    ("非圧雪", "非壓雪"),
+    ("圧雪", "壓雪"),
+    ("新雪", "新雪"),
+    ("締まった雪", "紮實雪"),
+    ("湿り雪", "濕雪"),
+    ("湿雪", "濕雪"),
+    ("ザラメ", "粗粒雪／春雪"),
+    ("シャバ雪", "濕重春雪"),
+    ("アイスバーン", "硬雪・結冰"),
+    ("硬雪", "硬雪"),
+    ("人工雪", "人工雪"),
+    ("粉雪", "粉雪"),
+    ("Powder", "粉雪"),
+    ("Groomed", "壓雪"),
+    ("Packed", "紮實壓雪"),
 ]
+SNOW_QUALITY_PATTERN = re.compile(
+    "(" + "|".join(re.escape(k) for k, _ in SNOW_QUALITY_RULES) + ")",
+    re.I,
+)
+SNOW_QUALITY_ZH_MAP = {k.lower(): zh for k, zh in SNOW_QUALITY_RULES}
+
+FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９＋－−ー．：", "0123456789+---.:")
+BLOCK_TAGS = {"p", "div", "tr", "li", "dd", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
+
+
+def normalize_text(text: str) -> str:
+    """正規化全形數字、單位與空白符號。"""
+    if not text:
+        return ""
+    s = html.unescape(text).translate(FULLWIDTH_TRANS)
+    s = s.replace("㎝", "cm").replace("ｃｍ", "cm").replace("℃", "°C")
+    s = re.sub(r"[ \t\r\f\v\u3000]+", " ", s)
+    return s.strip()
+
+
+def normalize_minus(val: str) -> str:
+    return val.translate(FULLWIDTH_TRANS).replace("+", "").strip()
+
+
+class StructuredExtractor(HTMLParser):
+    """使用標準庫解析 HTML 中的 <dl> 與 <table>（含橫向表格）鍵值對與純文字。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.text_chunks: list[str] = []
+        self.pairs: list[tuple[str, str]] = []
+
+        # <dl> 狀態
+        self.in_dl = False
+        self.in_dt = False
+        self.in_dd = False
+        self.cur_dt: list[str] = []
+        self.cur_dd: list[str] = []
+        self.last_dt = ""
+
+        # <table> 狀態
+        self.table_stack: list[list[list[tuple[str, str]]]] = []
+        self.in_cell = False
+        self.cell_tag = ""
+        self.cell_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t == "br":
+            self.text_chunks.append("\n")
+        elif t in {"td", "th"}:
+            self.text_chunks.append(" | ")
+            self.in_cell = True
+            self.cell_tag = t
+            self.cell_buf = []
+        elif t == "table":
+            self.table_stack.append([])
+        elif t == "tr" and self.table_stack:
+            self.table_stack[-1].append([])
+        elif t == "dl":
+            self.in_dl = True
+            self.last_dt = ""
+        elif t == "dt" and self.in_dl:
+            self.in_dt = True
+            self.cur_dt = []
+        elif t == "dd" and self.in_dl:
+            self.in_dd = True
+            self.cur_dd = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t in BLOCK_TAGS:
+            self.text_chunks.append("\n")
+
+        if t in {"td", "th"} and self.in_cell:
+            val = normalize_text("".join(self.cell_buf))
+            if self.table_stack and self.table_stack[-1]:
+                self.table_stack[-1][-1].append((self.cell_tag, val))
+            self.in_cell = False
+            self.cell_tag = ""
+            self.cell_buf = []
+        elif t == "table" and self.table_stack:
+            rows = self.table_stack.pop()
+            self._extract_table_pairs(rows)
+        elif t == "dt" and self.in_dt:
+            self.last_dt = normalize_text("".join(self.cur_dt))
+            self.in_dt = False
+        elif t == "dd" and self.in_dd:
+            dd_val = normalize_text("".join(self.cur_dd))
+            if self.last_dt and dd_val:
+                self.pairs.append((self.last_dt, dd_val))
+            self.in_dd = False
+        elif t == "dl":
+            self.in_dl = False
+            self.last_dt = ""
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        self.text_chunks.append(data)
+        if self.in_cell:
+            self.cell_buf.append(data)
+        if self.in_dt:
+            self.cur_dt.append(data)
+        if self.in_dd:
+            self.cur_dd.append(data)
+
+    def _extract_table_pairs(self, rows: list[list[tuple[str, str]]]) -> None:
+        clean_rows = [r for r in rows if r]
+        for idx, row in enumerate(clean_rows):
+            tags = [tag for tag, _ in row]
+            # 縱向鍵值列（th -> td，或雙欄 td -> td）
+            if len(row) >= 2:
+                for i in range(0, len(row) - 1):
+                    k_tag, k_val = row[i]
+                    v_tag, v_val = row[i + 1]
+                    if k_tag == "th" and v_tag == "td" and k_val and v_val:
+                        self.pairs.append((k_val, v_val))
+                if len(row) == 2 and all(tg == "td" for tg in tags) and row[0][1] and row[1][1]:
+                    self.pairs.append((row[0][1], row[1][1]))
+
+            # 橫向表格（整列為 th，下一列為同欄數 td）
+            if idx + 1 < len(clean_rows) and all(tg == "th" for tg in tags):
+                next_row = clean_rows[idx + 1]
+                if len(next_row) == len(row) and all(tg == "td" for tg, _ in next_row):
+                    for (_, k_val), (_, v_val) in zip(row, next_row):
+                        if k_val and v_val:
+                            self.pairs.append((k_val, v_val))
+
+    def get_plain_text(self) -> str:
+        raw = normalize_text("".join(self.text_chunks))
+        return re.sub(r"\n\s*\n+", "\n", raw).strip()
+
+
+def parse_html_document(raw_html: str) -> tuple[str, list[tuple[str, str]]]:
+    """解析 HTML，回傳 (正規化純文字, DOM 鍵值對列表)。"""
+    if not raw_html:
+        return "", []
+    parser = StructuredExtractor()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.get_plain_text(), parser.pairs
 
 
 def fetch_html(url: str) -> tuple[bool, str]:
@@ -137,42 +319,105 @@ def fetch_html(url: str) -> tuple[bool, str]:
         return False, ""
 
 
-def html_to_text(raw_html: str) -> str:
-    """移除腳本與樣式並轉換為保留結構換行的純文字。"""
-    if not raw_html:
+def find_pair_values(pairs: list[tuple[str, str]], key_pattern: re.Pattern[str]) -> list[tuple[str, str]]:
+    """從 DOM 鍵值對中依鍵名正規式搜尋匹配的 (鍵, 值)。"""
+    matched: list[tuple[str, str]] = []
+    for k, v in pairs:
+        if len(k) <= 50 and key_pattern.search(k):
+            matched.append((k, v))
+    return matched
+
+
+def extract_cm_value(text: str, allow_bare_number: bool = False, allow_signed: bool = False) -> int | None:
+    """從欄位文字安全擷取 cm 數值，排除標高 m 數值並限制合理範圍。"""
+    if not text:
+        return None
+    # 移除標高數值避免誤抓，例如 標高 1,074m / 1074m
+    cleaned = re.sub(r"\d[\d,]*\s*m\b", " ", text, flags=re.I)
+    sign_pat = r"([+-]?\d{1,3})" if allow_signed else r"(\d{1,3})"
+    m = re.search(rf"{sign_pat}\s*cm\b", cleaned, re.I)
+    if m:
+        val = int(m.group(1))
+        if (-200 if allow_signed else 0) <= val <= 800:
+            return val
+    if allow_bare_number and not re.search(r"[°℃%]", cleaned):
+        m_bare = re.search(rf"^\s*{sign_pat}\s*$", cleaned)
+        if m_bare:
+            val = int(m_bare.group(1))
+            if (-200 if allow_signed else 0) <= val <= 800:
+                return val
+    return None
+
+
+def extract_snow_quality(raw: str) -> str:
+    """使用嚴格白名單擷取雪質詞彙，保留原文並附繁體中文翻譯。"""
+    if not raw:
         return ""
-    s = re.sub(r"<!--[\s\S]*?-->", " ", raw_html)
-    s = re.sub(r"<(script|style|noscript)[\s\S]*?</\1>", " ", s, flags=re.I)
-    s = re.sub(r"<(br|/(?:p|div|tr|li|dd|dt|h[1-6]))[^>]*>", "\n", s, flags=re.I)
-    s = re.sub(r"<(td|th)[^>]*>", " | ", s, flags=re.I)
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = html.unescape(s)
-    s = re.sub(r"[ \t\r\f\v]+", " ", s)
-    s = re.sub(r"\n\s*\n+", "\n", s)
-    return s.strip()
-
-
-def normalize_minus(val: str) -> str:
-    return val.replace("−", "-").replace("ー", "-").replace("－", "-").strip()
-
-
-def format_snow_quality(raw: str) -> str:
-    cleaned = re.sub(r"[\s\|]+", " ", raw).strip()
-    if not cleaned or re.fullmatch(r"[-―ー\s]+", cleaned):
+    m = SNOW_QUALITY_PATTERN.search(raw)
+    if not m:
         return ""
-    # 避免誤把氣溫或純數字當成雪質
-    if re.search(r"[°℃]|^-?\d+(\.\d+)?$", cleaned):
+    token = m.group(1)
+    zh = SNOW_QUALITY_ZH_MAP.get(token.lower(), "")
+    if not zh:
+        return token
+    if zh == token:
+        return f"{token}（{zh}）"
+    return f"{token}（{zh}）"
+
+
+def extract_temp_from_value(raw: str) -> str:
+    """從欄位值解析溫度（支援最高/最低或單一數值）。"""
+    if not raw:
         return ""
-    for pattern, zh in SNOW_QUALITY_MAP:
-        if pattern.search(cleaned):
-            if zh in cleaned:
-                return cleaned
-            return f"{cleaned}（{zh}）"
-    return cleaned
+    hi_lo = re.search(
+        r"最高[\s：:]*([+-]?\d+(?:\.\d+)?)\s*°?C?[\s/｜|,]*最低[\s：:]*([+-]?\d+(?:\.\d+)?)\s*°?C?",
+        raw,
+        re.I,
+    )
+    if hi_lo:
+        return f"最高 {normalize_minus(hi_lo.group(1))}°C / 最低 {normalize_minus(hi_lo.group(2))}°C"
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*°C\b", raw, re.I)
+    if m:
+        val = float(normalize_minus(m.group(1)))
+        if -50.0 <= val <= 45.0:
+            return f"{normalize_minus(m.group(1))}°C"
+    return ""
 
 
-def parse_surfsnow(text: str, resort: dict[str, Any]) -> dict[str, Any]:
-    """解析 SURF&SNOW 頁面欄位。"""
+def extract_updated_at(text: str, current_year: int) -> str:
+    """擷取雪況更新時間並排除歷史年份（如 2006）與開季預告日（如 11/28 オープン）。"""
+    # 1. 優先抓明確緊鄰「更新 / 現在 / 時点 / 発表」的日期時間
+    priority_patterns = [
+        r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)\s*(?:更新|現在|時点|発表)",
+        r"(?:更新日時?|発表日時?|最終更新)[\s：:|]*(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)",
+        r"(\d{1,2}月\d{1,2}日(?:\s*\d{1,2}[:時]\d{0,2}分?)?)\s*(?:更新|現在|時点|発表)",
+    ]
+    for pat in priority_patterns:
+        for m in re.finditer(pat, text):
+            candidate = m.group(1).strip()
+            year_m = re.match(r"^(20\d{2})", candidate)
+            if year_m and not (current_year - 1 <= int(year_m.group(1)) <= current_year + 1):
+                continue
+            return candidate
+
+    # 2. 次優先：找合理年份內的日期，但排除前後緊鄰オープン／営業期間的日期
+    for m in re.finditer(r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)", text):
+        candidate = m.group(1).strip()
+        year = int(candidate[:4])
+        if not (current_year - 1 <= year <= current_year + 1):
+            continue
+        ctx_start = max(0, m.start() - 18)
+        ctx_end = min(len(text), m.end() + 22)
+        context = text[ctx_start:ctx_end]
+        if re.search(r"オープン|営業期間|予定|開始|開板|SEASON", context, re.I):
+            continue
+        return candidate
+
+    return ""
+
+
+def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, Any], current_year: int) -> dict[str, Any]:
+    """解析 SURF&SNOW 頁面（結合 DOM 鍵值與純文字備援）。"""
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業休止|一時休止|クローズ中", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業期間外|今季営業終了", text)),
@@ -183,7 +428,7 @@ def parse_surfsnow(text: str, resort: dict[str, Any]) -> dict[str, Any]:
         "temperature": "",
         "openCourses": None,
         "totalCourses": resort["totalCourses"],
-        "updatedAt": "",
+        "updatedAt": extract_updated_at(text, current_year),
     }
 
     st_m = re.search(r"(全面滑走可|一部滑走可|一部滑走不可|オープン前|滑走不可|準備中)", text)
@@ -192,50 +437,80 @@ def parse_surfsnow(text: str, resort: dict[str, Any]) -> dict[str, Any]:
         if st_m.group(1) in ("オープン前", "準備中"):
             data["isPreSeason"] = True
 
-    depth_m = re.search(r"積雪(?:深|量)?[\s\|：:]*([0-9]{1,3})\s*cm", text, re.I)
-    if depth_m:
-        data["snowDepthCm"] = int(depth_m.group(1))
+    # 1. DOM 鍵值對優先
+    for k, v in find_pair_values(pairs, re.compile(r"^積雪|積雪(?:深|量)")):
+        if re.search(r"前日|差|比", k):
+            continue
+        cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
+        if cm is not None:
+            data["snowDepthCm"] = cm
+            break
 
-    diff_m = re.search(
-        r"(?:前日の積雪差|前日比|24時間降雪|新雪)[\s\|：:]*([+\-＋－]?\d{1,3})\s*cm",
-        text,
-        re.I,
-    )
-    if diff_m:
-        data["snowDiffCm"] = int(normalize_minus(diff_m.group(1)).replace("+", ""))
+    for k, v in find_pair_values(pairs, re.compile(r"前日の積雪差|前日比|24時間|降雪|新雪")):
+        cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()), allow_signed=True)
+        if cm is not None:
+            data["snowDiffCm"] = cm
+            break
 
-    q_m = re.search(r"雪質[\s\|：:]*([^\n\|]{1,20})", text)
-    if q_m:
-        data["snowQuality"] = format_snow_quality(q_m.group(1))
+    for _, v in find_pair_values(pairs, re.compile(r"雪質")):
+        q = extract_snow_quality(v)
+        if q:
+            data["snowQuality"] = q
+            break
 
-    hi_lo_m = re.search(
-        r"最高[\s：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?[\s\/｜|]*最低[\s：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?",
-        text,
-        re.I,
-    )
-    if hi_lo_m:
-        hi = normalize_minus(hi_lo_m.group(1))
-        lo = normalize_minus(hi_lo_m.group(2))
-        data["temperature"] = f"最高 {hi}°C / 最低 {lo}°C（SURF&SNOW）"
-    else:
-        t_m = re.search(r"気温[\s\|：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?", text, re.I)
-        if t_m:
-            data["temperature"] = f"{normalize_minus(t_m.group(1))}°C（SURF&SNOW 未分區）"
+    for k, v in find_pair_values(pairs, re.compile(r"気温|最高\s*/\s*最低")):
+        t = extract_temp_from_value(v)
+        if t:
+            data["temperature"] = f"{t}（SURF&SNOW）"
+            break
+
+    # 2. 純文字備援（容忍中間夾雜英文或換行空白）
+    if data["snowDepthCm"] is None:
+        m = re.search(r"積雪(?:深|量)?[^\n]{0,20}?(\d{1,3})\s*cm", text, re.I)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 800:
+                data["snowDepthCm"] = val
+
+    if data["snowDiffCm"] is None:
+        m = re.search(
+            r"(?:前日の積雪差|前日比|24時間降雪|新雪)[^\n]{0,20}?([+-]?\d{1,3})\s*cm",
+            text,
+            re.I,
+        )
+        if m:
+            data["snowDiffCm"] = int(m.group(1))
+
+    if not data["snowQuality"]:
+        m = re.search(r"雪質[^\n]{0,25}", text)
+        if m:
+            data["snowQuality"] = extract_snow_quality(m.group(0))
+
+    if not data["temperature"]:
+        hi_lo = re.search(
+            r"最高[\s：:|]*([+-]?\d+(?:\.\d+)?)\s*°?C?[^\n]{0,16}?最低[\s：:|]*([+-]?\d+(?:\.\d+)?)\s*°?C?",
+            text,
+            re.I,
+        )
+        if hi_lo:
+            data["temperature"] = (
+                f"最高 {normalize_minus(hi_lo.group(1))}°C / 最低 {normalize_minus(hi_lo.group(2))}°C（SURF&SNOW）"
+            )
+        else:
+            t_m = re.search(r"気温[^\n]{0,20}?([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+            if t_m:
+                data["temperature"] = f"{normalize_minus(t_m.group(1))}°C（SURF&SNOW 未分區）"
 
     ratio_m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})\s*(?:コース|本)", text)
     if ratio_m:
         data["openCourses"] = int(ratio_m.group(1))
         data["totalCourses"] = int(ratio_m.group(2))
 
-    upd_m = re.search(r"(20\d{2}[\/年.-]\d{1,2}[\/月.-]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)", text)
-    if upd_m:
-        data["updatedAt"] = upd_m.group(1).strip()
-
     return data
 
 
-def parse_official(text: str, resort: dict[str, Any]) -> dict[str, Any]:
-    """解析滑雪場官方網站雪況欄位。"""
+def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, Any], current_year: int) -> dict[str, Any]:
+    """解析滑雪場官方網站雪況（DOM 鍵值對 + 容忍雙語副標的正規備援）。"""
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業(?:を)?(?:一時)?休止|臨時休業", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業開始前|COMING SOON|準備中", text, re.I)),
@@ -251,85 +526,135 @@ def parse_official(text: str, resort: dict[str, Any]) -> dict[str, Any]:
         "openCourses": None,
         "totalCourses": resort["totalCourses"],
         "remarks": [],
-        "updatedAt": "",
+        "updatedAt": extract_updated_at(text, current_year),
     }
 
-    for pat in (
-        r"(?:山頂|上部|やまびこ(?:エリア|ゲレンデ)?)[^\n]{0,25}?積雪(?:量|深)?[\s\|：:]*([0-9]{1,3})\s*cm",
-        r"積雪(?:量|深)?[^\n]{0,15}?(?:山頂|上部|やまびこ)[\s\|：:]*([0-9]{1,3})\s*cm",
-        r"(?:山頂積雪|TOP|SUMMIT)[\s\|：:]*([0-9]{1,3})\s*cm",
-    ):
-        m = re.search(pat, text, re.I)
-        if m:
-            data["summitSnowCm"] = int(m.group(1))
-            break
+    # 1. DOM 鍵值對優先
+    for k, v in find_pair_values(pairs, re.compile(r"山頂|上部|やまびこ|TOP|SUMMIT", re.I)):
+        if re.search(r"積雪|SNOW", k, re.I) and not re.search(r"降雪|新雪|SNOWFALL", k, re.I):
+            cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
+            if cm is not None:
+                data["summitSnowCm"] = cm
+                break
 
-    for pat in (
-        r"(?:山麓|下部|ベース|長坂)[^\n]{0,25}?積雪(?:量|深)?[\s\|：:]*([0-9]{1,3})\s*cm",
-        r"積雪(?:量|深)?[^\n]{0,15}?(?:山麓|下部|ベース)[\s\|：:]*([0-9]{1,3})\s*cm",
-        r"(?:山麓積雪|BASE)[\s\|：:]*([0-9]{1,3})\s*cm",
-    ):
-        m = re.search(pat, text, re.I)
-        if m:
-            data["baseSnowCm"] = int(m.group(1))
-            break
+    for k, v in find_pair_values(pairs, re.compile(r"山麓|下部|ベース|長坂|BASE", re.I)):
+        if re.search(r"積雪|SNOW", k, re.I) and not re.search(r"降雪|新雪|SNOWFALL", k, re.I):
+            cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
+            if cm is not None:
+                data["baseSnowCm"] = cm
+                break
 
     if data["summitSnowCm"] is None and data["baseSnowCm"] is None:
-        m = re.search(r"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION)[\s\|：:]*([0-9]{1,3})\s*cm", text, re.I)
-        if m:
-            data["singleSnowCm"] = int(m.group(1))
+        for k, v in find_pair_values(pairs, re.compile(r"^積雪|SNOW\s*ACCUMULATION", re.I)):
+            cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
+            if cm is not None:
+                data["singleSnowCm"] = cm
+                break
 
-    for label, pat in (
-        ("昨晩からの降雪", r"昨晩からの降雪[\s\|：:]*([0-9]{1,3})\s*cm"),
-        ("24h 降雪", r"(?:24[hH時間]|降雪\s*[\(（]?24[hH][\)）]?)[\s\|：:]*([0-9]{1,3})\s*cm"),
-        ("新雪／昨日降雪", r"(?:新雪(?:量)?|昨日降雪|降雪量)[\s\|：:]*([0-9]{1,3})\s*cm"),
-    ):
-        m = re.search(pat, text, re.I)
-        if m:
-            data["newSnowCm"] = int(m.group(1))
-            data["newSnowLabel"] = label
+    for k, v in find_pair_values(pairs, re.compile(r"昨晩からの降雪|SNOWFALL|24[hH時間]|昨日降雪|新雪", re.I)):
+        cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
+        if cm is not None:
+            data["newSnowCm"] = cm
+            data["newSnowLabel"] = k[:20]
             break
 
-    q_m = re.search(r"(?:雪質|SNOW\s*CONDITIONS?)[\s\|：:]*([^\n\|]{1,22})", text, re.I)
-    if q_m:
-        data["snowQuality"] = format_snow_quality(q_m.group(1))
-    if not data["snowQuality"] and not data["isPreSeason"] and not data["isPaused"]:
-        kq_m = re.search(
-            r"(極上パウダースノー|パウダースノー|パウダー|非圧雪|圧雪|湿雪|ザラメ|アイスバーン)",
-            text,
-        )
-        if kq_m:
-            data["snowQuality"] = format_snow_quality(kq_m.group(1))
+    for _, v in find_pair_values(pairs, re.compile(r"雪質|SNOW\s*CONDITIONS?", re.I)):
+        q = extract_snow_quality(v)
+        if q:
+            data["snowQuality"] = q
+            break
 
-    st_m = re.search(
-        r"(?:山頂|上部|やまびこ)[^\n]{0,20}?(?:気温|TEMP)[\s\|：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?",
-        text,
-        re.I,
-    )
-    bt_m = re.search(
-        r"(?:山麓|下部|ベース)[^\n]{0,20}?(?:気温|TEMP)[\s\|：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?",
-        text,
-        re.I,
-    )
-    if st_m:
-        data["summitTemp"] = f"{normalize_minus(st_m.group(1))}°C"
-    if bt_m:
-        data["baseTemp"] = f"{normalize_minus(bt_m.group(1))}°C"
-    if not data["summitTemp"] and not data["baseTemp"]:
-        t_m = re.search(r"(?:気温|TEMPERATURE)[\s\|：:]*([+\-−ー]?\d+(?:\.\d+)?)\s*[°℃]C?", text, re.I)
-        if t_m:
-            data["singleTemp"] = f"{normalize_minus(t_m.group(1))}°C（官網未分區）"
+    for k, v in find_pair_values(pairs, re.compile(r"気温|TEMPERATURE", re.I)):
+        t = extract_temp_from_value(v)
+        if not t:
+            continue
+        if re.search(r"山頂|上部|やまびこ|TOP", k, re.I):
+            data["summitTemp"] = t
+        elif re.search(r"山麓|下部|ベース|BASE", k, re.I):
+            data["baseTemp"] = t
+        elif not data["singleTemp"]:
+            data["singleTemp"] = f"{t}（官網未分區）"
+
+    # 2. 純文字容忍雙語副標（如 山頂積雪 SNOW ACCUMULATION 130cm）備援
+    if data["summitSnowCm"] is None:
+        for pat in (
+            r"(?:山頂積雪|山頂[^\n]{0,20}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
+            r"(?:やまびこ(?:エリア|ゲレンデ)?[^\n]{0,30}?積雪)[^\n]{0,30}?(\d{1,3})\s*cm",
+        ):
+            m = re.search(pat, text, re.I)
+            if m and 0 <= int(m.group(1)) <= 800:
+                data["summitSnowCm"] = int(m.group(1))
+                break
+
+    if data["baseSnowCm"] is None:
+        for pat in (
+            r"(?:山麓積雪|山麓[^\n]{0,20}?積雪|下部[^\n]{0,20}?積雪|BASE\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
+        ):
+            m = re.search(pat, text, re.I)
+            if m and 0 <= int(m.group(1)) <= 800:
+                data["baseSnowCm"] = int(m.group(1))
+                break
+
+    if data["summitSnowCm"] is None and data["baseSnowCm"] is None and data["singleSnowCm"] is None:
+        m = re.search(r"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION)[^\n]{0,35}?(\d{1,3})\s*cm", text, re.I)
+        if m and 0 <= int(m.group(1)) <= 800:
+            data["singleSnowCm"] = int(m.group(1))
+
+    if data["newSnowCm"] is None:
+        for label, pat in (
+            ("昨晩からの降雪", r"(?:昨晩からの降雪|SNOWFALL)[^\n]{0,35}?(\d{1,3})\s*cm"),
+            ("24h 降雪", r"(?:24[hH時間]|降雪\s*\(?24[hH]\)?)[^\n]{0,30}?(\d{1,3})\s*cm"),
+            ("新雪／昨日降雪", r"(?:新雪(?:量)?|昨日降雪|降雪量)[^\n]{0,30}?(\d{1,3})\s*cm"),
+        ):
+            m = re.search(pat, text, re.I)
+            if m and 0 <= int(m.group(1)) <= 300:
+                data["newSnowCm"] = int(m.group(1))
+                data["newSnowLabel"] = label
+                break
+
+    if not data["snowQuality"]:
+        m = re.search(r"(?:雪質|SNOW\s*CONDITIONS?)[^\n]{0,40}", text, re.I)
+        if m:
+            data["snowQuality"] = extract_snow_quality(m.group(0))
+
+    if not data["summitTemp"]:
+        m = re.search(
+            r"(?:山頂|上部|やまびこ)[^\n]{0,25}?(?:気温|TEMP(?:ERATURE)?)[^\n]{0,25}?([+-]?\d+(?:\.\d+)?)\s*°C",
+            text,
+            re.I,
+        )
+        if m:
+            data["summitTemp"] = f"{normalize_minus(m.group(1))}°C"
+
+    if not data["baseTemp"]:
+        m = re.search(
+            r"(?:山麓|下部|ベース)[^\n]{0,25}?(?:気温|TEMP(?:ERATURE)?)[^\n]{0,25}?([+-]?\d+(?:\.\d+)?)\s*°C",
+            text,
+            re.I,
+        )
+        if m:
+            data["baseTemp"] = f"{normalize_minus(m.group(1))}°C"
+
+    if not data["summitTemp"] and not data["baseTemp"] and not data["singleTemp"]:
+        m = re.search(r"(?:気温|TEMPERATURE)[^\n]{0,30}?([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+        if m:
+            val = float(normalize_minus(m.group(1)))
+            if -50.0 <= val <= 45.0:
+                data["singleTemp"] = f"{normalize_minus(m.group(1))}°C（官網未分區）"
 
     ratio_m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})\s*(?:コース|本)", text)
     if ratio_m:
         data["openCourses"] = int(ratio_m.group(1))
         data["totalCourses"] = int(ratio_m.group(2))
     else:
-        open_m = re.search(r"滑走可能コース[\s\|：:]*(\d{1,2})\s*(?:コース|本)", text)
+        open_m = re.search(r"滑走可能コース[^\n]{0,20}?(\d{1,2})\s*(?:コース|本)", text)
         if open_m:
             data["openCourses"] = int(open_m.group(1))
 
-    open_date_m = re.search(r"(12月\d{1,2}日[^。\n]{0,12}?オープン予定|12月(?:上旬|中旬|下旬)[^。\n]{0,10}?オープン予定)", text)
+    open_date_m = re.search(
+        r"(12月\d{1,2}日[^。\n]{0,12}?オープン予定|12月(?:上旬|中旬|下旬)[^。\n]{0,10}?オープン予定)",
+        text,
+    )
     if open_date_m:
         data["remarks"].append(open_date_m.group(1))
     if "一部滑走可" in text:
@@ -339,27 +664,62 @@ def parse_official(text: str, resort: dict[str, Any]) -> dict[str, Any]:
     if re.search(r"下山[^\n]{0,15}(?:ゴンドラ|ロープウェー)", text):
         data["remarks"].append("下山須搭空中纜車")
 
-    upd_m = re.search(
-        r"(20\d{2}[\/年.-]\d{1,2}[\/月.-]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?|\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2})",
-        text,
-    )
-    if upd_m:
-        data["updatedAt"] = upd_m.group(1).strip()
-
     return data
 
 
-def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None) -> dict[str, Any]:
+def merge_surfsnow_pages(pages: list[dict[str, Any]], resort: dict[str, Any]) -> dict[str, Any] | None:
+    """合併同雪場的 SURF&SNOW we.htm（天氣頁）與 s.htm（概覽頁）解析結果。"""
+    if not pages:
+        return None
+    merged: dict[str, Any] = {
+        "isPaused": any(p["isPaused"] for p in pages),
+        "isPreSeason": any(p["isPreSeason"] for p in pages),
+        "statusText": "",
+        "snowDepthCm": None,
+        "snowDiffCm": None,
+        "snowQuality": "",
+        "temperature": "",
+        "openCourses": None,
+        "totalCourses": resort["totalCourses"],
+        "updatedAt": "",
+    }
+    for p in pages:
+        for key in ("statusText", "snowQuality", "temperature", "updatedAt"):
+            if not merged[key] and p[key]:
+                merged[key] = p[key]
+        for key in ("snowDepthCm", "snowDiffCm", "openCourses"):
+            if merged[key] is None and p[key] is not None:
+                merged[key] = p[key]
+        if p["totalCourses"]:
+            merged["totalCourses"] = p["totalCourses"]
+    return merged
+
+
+def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, current_year: int) -> dict[str, Any]:
     """整合官網與 SURF&SNOW 欄位，無更新時不猜測數值。"""
-    official_chunks: list[str] = []
+    official_texts: list[str] = []
+    official_pairs: list[tuple[str, str]] = []
     for url in resort["officialUrls"]:
         ok, raw_html = fetch_html(url)
         if ok:
-            official_chunks.append(html_to_text(raw_html))
+            txt, prs = parse_html_document(raw_html)
+            official_texts.append(txt)
+            official_pairs.extend(prs)
 
-    ok_surf, raw_surf = fetch_html(resort["surfSnowUrl"])
-    surf = parse_surfsnow(html_to_text(raw_surf), resort) if ok_surf else None
-    off = parse_official("\n".join(official_chunks), resort) if official_chunks else None
+    surf_pages: list[dict[str, Any]] = []
+    for url in resort["surfSnowUrls"]:
+        ok_surf, raw_surf = fetch_html(url)
+        if ok_surf:
+            s_txt, s_prs = parse_html_document(raw_surf)
+            surf_pages.append(parse_surfsnow(s_txt, s_prs, resort, current_year))
+
+    surf = merge_surfsnow_pages(surf_pages, resort)
+    off = parse_official("\n".join(official_texts), official_pairs, resort, current_year) if official_texts else None
+
+    print(f"[DEBUG] {resort['id']} off={off}")
+    print(f"[DEBUG] {resort['id']} surf={surf}")
+
+    primary_surf_url = resort["surfSnowUrls"][0]
 
     if not off and not surf:
         if prev_resort:
@@ -391,7 +751,7 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None) -
             "updatedAt": "未取得",
             "officialUrl": resort["officialUrls"][0],
             "officialHomeUrl": resort["officialUrls"][-1],
-            "surfSnowUrl": resort["surfSnowUrl"],
+            "surfSnowUrl": primary_surf_url,
         }
 
     is_paused = bool((off and off["isPaused"]) or (surf and surf["isPaused"]))
@@ -531,7 +891,7 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None) -
         "updatedAt": " ／ ".join(upd_parts) if upd_parts else datetime.datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d"),
         "officialUrl": resort["officialUrls"][0],
         "officialHomeUrl": resort["officialUrls"][-1],
-        "surfSnowUrl": resort["surfSnowUrl"],
+        "surfSnowUrl": primary_surf_url,
     }
 
 
@@ -554,7 +914,7 @@ def main() -> None:
     is_catchup = now.hour > 8 or (now.hour == 8 and now.minute > 35)
     catchup_note = f"原定 08:30，實際於 {hhmm} 補抓" if is_catchup else ""
 
-    resorts_data = [collect_resort(r, prev_map.get(r["id"])) for r in RESORTS]
+    resorts_data = [collect_resort(r, prev_map.get(r["id"]), now.year) for r in RESORTS]
 
     payload = {
         "updatedAtTaipei": now.strftime("%Y-%m-%d %H:%M (UTC+8)"),

@@ -2,7 +2,8 @@
 """每日日本五大滑雪場雪況擷取腳本（純 Python 標準函式庫，免安裝第三方套件）。
 
 優先抓取 5 座滑雪場官網並交叉比對 SURF&SNOW（同時解析天氣頁 we.htm 與概覽頁 s.htm），
-結合標準庫 HTML DOM 鍵值擷取器與容忍雙語副標的正規匹配，輸出結構化 JSON 至 data/snow_report.json。
+結合標準庫 HTML DOM 結構解析器、逐條雪道狀態統計與容忍雙語副標的正規匹配，
+輸出結構化 JSON 至 data/snow_report.json。
 """
 
 from __future__ import annotations
@@ -108,7 +109,6 @@ RESORTS: list[dict[str, Any]] = [
     },
 ]
 
-# 嚴格雪質白名單（優先長詞匹配），徹底排除標題「雪質」或氣溫數字誤填
 SNOW_QUALITY_RULES: list[tuple[str, str]] = [
     ("極上パウダースノー", "極致粉雪"),
     ("極上パウダー", "極致粉雪"),
@@ -139,6 +139,13 @@ SNOW_QUALITY_ZH_MAP = {k.lower(): zh for k, zh in SNOW_QUALITY_RULES}
 FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９＋－−ー．：", "0123456789+---.:")
 BLOCK_TAGS = {"p", "div", "tr", "li", "dd", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
 
+LIFT_EXCLUDE_RE = re.compile(
+    r"リフト|ゴンドラ|ロープウェー|エスカレーター|クワッド|ペア|トリプル|Lift|Gondola|Ropeway",
+    re.I,
+)
+COURSE_KEYWORD_RE = re.compile(r"コース|Course|ゲレンデ", re.I)
+TABLE_HEADER_RE = re.compile(r"(?:コース名|ゲレンデ名).*(?:状況|ステータス|状態|難易度)", re.I)
+
 
 def normalize_text(text: str) -> str:
     """正規化全形數字、單位與空白符號。"""
@@ -154,14 +161,54 @@ def normalize_minus(val: str) -> str:
     return val.translate(FULLWIDTH_TRANS).replace("+", "").strip()
 
 
+def detect_status_marker_from_img(alt: str, src: str) -> str:
+    """從 <img> 的 alt 或 src 推斷開放狀態標記。"""
+    alt_n = normalize_text(alt)
+    src_l = (src or "").lower()
+    if any(t in alt_n for t in ("滑走不可", "×", "✕", "✖", "運休", "閉鎖")) or re.search(
+        r"\b(?:close|closed)\b", alt_n, re.I
+    ):
+        return "[IMG:CLOSED]"
+    if any(t in alt_n for t in ("一部滑走", "△")) or "partial" in alt_n.lower():
+        return "[IMG:PARTIAL]"
+    if any(t in alt_n for t in ("滑走可能", "滑走可", "○", "◯", "◎")) or re.search(
+        r"\bopen\b", alt_n, re.I
+    ):
+        return "[IMG:OPEN]"
+
+    if any(t in src_l for t in ("batsu", "cross", "close", "closed", "_ng", "-ng", "/ng")):
+        return "[IMG:CLOSED]"
+    if any(t in src_l for t in ("sankaku", "triangle", "partial", "part")):
+        return "[IMG:PARTIAL]"
+    if any(t in src_l for t in ("maru", "circle", "open", "_ok", "-ok", "/ok")):
+        return "[IMG:OPEN]"
+    return ""
+
+
+def detect_status_marker_from_class(cls_attr: str) -> str:
+    """從元素的 class 屬性推斷明確狀態標記。"""
+    if not cls_attr:
+        return ""
+    tokens = set(re.split(r"\s+", cls_attr.lower().strip()))
+    if tokens & {"is-close", "is-closed", "status-close", "status-closed", "course-close", "closed", "close"}:
+        return "[IMG:CLOSED]"
+    if tokens & {"is-partial", "status-partial", "partial"}:
+        return "[IMG:PARTIAL]"
+    if tokens & {"is-open", "status-open", "course-open", "open"}:
+        return "[IMG:OPEN]"
+    return ""
+
+
 class StructuredExtractor(HTMLParser):
-    """使用標準庫解析 HTML 中的 <dl> 與 <table>（含橫向表格）鍵值對與純文字。"""
+    """使用標準庫解析 HTML 中的 <dl>、<table>（含完整列）、<li> 清單與狀態圖示。"""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.skip_depth = 0
         self.text_chunks: list[str] = []
         self.pairs: list[tuple[str, str]] = []
+        self.tables: list[list[list[str]]] = []
+        self.list_items: list[str] = []
 
         # <dl> 狀態
         self.in_dl = False
@@ -177,12 +224,37 @@ class StructuredExtractor(HTMLParser):
         self.cell_tag = ""
         self.cell_buf: list[str] = []
 
+        # <li> 狀態
+        self.li_stack: list[list[str]] = []
+
+    def _append_token(self, token: str) -> None:
+        if not token:
+            return
+        padded = f" {token} "
+        self.text_chunks.append(padded)
+        if self.in_cell:
+            self.cell_buf.append(padded)
+        if self.in_dt:
+            self.cur_dt.append(padded)
+        if self.in_dd:
+            self.cur_dd.append(padded)
+        for buf in self.li_stack:
+            buf.append(padded)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t in {"script", "style", "noscript"}:
             self.skip_depth += 1
             return
         if self.skip_depth > 0:
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_marker = detect_status_marker_from_class(attr_map.get("class", ""))
+
+        if t == "img":
+            img_marker = detect_status_marker_from_img(attr_map.get("alt", ""), attr_map.get("src", ""))
+            self._append_token(img_marker)
             return
 
         if t == "br":
@@ -205,6 +277,11 @@ class StructuredExtractor(HTMLParser):
         elif t == "dd" and self.in_dl:
             self.in_dd = True
             self.cur_dd = []
+        elif t == "li":
+            self.li_stack.append([])
+
+        if cls_marker:
+            self._append_token(cls_marker)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -228,6 +305,9 @@ class StructuredExtractor(HTMLParser):
         elif t == "table" and self.table_stack:
             rows = self.table_stack.pop()
             self._extract_table_pairs(rows)
+            clean_table = [[cell_val for _, cell_val in r if cell_val] for r in rows if r]
+            if clean_table:
+                self.tables.append(clean_table)
         elif t == "dt" and self.in_dt:
             self.last_dt = normalize_text("".join(self.cur_dt))
             self.in_dt = False
@@ -239,6 +319,10 @@ class StructuredExtractor(HTMLParser):
         elif t == "dl":
             self.in_dl = False
             self.last_dt = ""
+        elif t == "li" and self.li_stack:
+            li_val = normalize_text("".join(self.li_stack.pop()))
+            if li_val:
+                self.list_items.append(li_val)
 
     def handle_data(self, data: str) -> None:
         if self.skip_depth > 0:
@@ -250,12 +334,13 @@ class StructuredExtractor(HTMLParser):
             self.cur_dt.append(data)
         if self.in_dd:
             self.cur_dd.append(data)
+        for buf in self.li_stack:
+            buf.append(data)
 
     def _extract_table_pairs(self, rows: list[list[tuple[str, str]]]) -> None:
         clean_rows = [r for r in rows if r]
         for idx, row in enumerate(clean_rows):
             tags = [tag for tag, _ in row]
-            # 縱向鍵值列（th -> td，或雙欄 td -> td）
             if len(row) >= 2:
                 for i in range(0, len(row) - 1):
                     k_tag, k_val = row[i]
@@ -265,7 +350,6 @@ class StructuredExtractor(HTMLParser):
                 if len(row) == 2 and all(tg == "td" for tg in tags) and row[0][1] and row[1][1]:
                     self.pairs.append((row[0][1], row[1][1]))
 
-            # 橫向表格（整列為 th，下一列為同欄數 td）
             if idx + 1 < len(clean_rows) and all(tg == "th" for tg in tags):
                 next_row = clean_rows[idx + 1]
                 if len(next_row) == len(row) and all(tg == "td" for tg, _ in next_row):
@@ -278,14 +362,14 @@ class StructuredExtractor(HTMLParser):
         return re.sub(r"\n\s*\n+", "\n", raw).strip()
 
 
-def parse_html_document(raw_html: str) -> tuple[str, list[tuple[str, str]]]:
-    """解析 HTML，回傳 (正規化純文字, DOM 鍵值對列表)。"""
+def parse_html_document(raw_html: str) -> tuple[str, list[tuple[str, str]], list[list[list[str]]], list[str]]:
+    """解析 HTML，回傳 (正規化純文字, DOM 鍵值對, 表格列表, 清單項目列表)。"""
     if not raw_html:
-        return "", []
+        return "", [], [], []
     parser = StructuredExtractor()
     parser.feed(raw_html)
     parser.close()
-    return parser.get_plain_text(), parser.pairs
+    return parser.get_plain_text(), parser.pairs, parser.tables, parser.list_items
 
 
 def fetch_html(url: str) -> tuple[bool, str]:
@@ -332,7 +416,6 @@ def extract_cm_value(text: str, allow_bare_number: bool = False, allow_signed: b
     """從欄位文字安全擷取 cm 數值，排除標高 m 數值並限制合理範圍。"""
     if not text:
         return None
-    # 移除標高數值避免誤抓，例如 標高 1,074m / 1074m
     cleaned = re.sub(r"\d[\d,]*\s*m\b", " ", text, flags=re.I)
     sign_pat = r"([+-]?\d{1,3})" if allow_signed else r"(\d{1,3})"
     m = re.search(rf"{sign_pat}\s*cm\b", cleaned, re.I)
@@ -360,8 +443,6 @@ def extract_snow_quality(raw: str) -> str:
     zh = SNOW_QUALITY_ZH_MAP.get(token.lower(), "")
     if not zh:
         return token
-    if zh == token:
-        return f"{token}（{zh}）"
     return f"{token}（{zh}）"
 
 
@@ -386,7 +467,6 @@ def extract_temp_from_value(raw: str) -> str:
 
 def extract_updated_at(text: str, current_year: int) -> str:
     """擷取雪況更新時間並排除歷史年份（如 2006）與開季預告日（如 11/28 オープン）。"""
-    # 1. 優先抓明確緊鄰「更新 / 現在 / 時点 / 発表」的日期時間
     priority_patterns = [
         r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)\s*(?:更新|現在|時点|発表)",
         r"(?:更新日時?|発表日時?|最終更新)[\s：:|]*(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)",
@@ -400,7 +480,6 @@ def extract_updated_at(text: str, current_year: int) -> str:
                 continue
             return candidate
 
-    # 2. 次優先：找合理年份內的日期，但排除前後緊鄰オープン／営業期間的日期
     for m in re.finditer(r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)", text):
         candidate = m.group(1).strip()
         year = int(candidate[:4])
@@ -416,8 +495,179 @@ def extract_updated_at(text: str, current_year: int) -> str:
     return ""
 
 
-def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, Any], current_year: int) -> dict[str, Any]:
+def _classify_course_row(row_text: str) -> tuple[str | None, str]:
+    """判斷單筆表格列或清單項目是否為雪道及其開放狀態（open/partial/closed）。"""
+    if not row_text or len(row_text) > 160 or TABLE_HEADER_RE.search(row_text):
+        return None, ""
+    if LIFT_EXCLUDE_RE.search(row_text) and not COURSE_KEYWORD_RE.search(row_text):
+        return None, ""
+
+    status: str | None = None
+    # 先檢查閉鎖與部分開放，避免「滑走不可」「一部滑走可」被「滑走可」誤抓
+    if "[IMG:CLOSED]" in row_text or re.search(
+        r"\b(?:CLOSED|CLOSE)\b|クローズ|滑走不可|閉鎖|運休|準備中|[×✕✖]",
+        row_text,
+        re.I,
+    ):
+        status = "closed"
+    elif "[IMG:PARTIAL]" in row_text or re.search(
+        r"一部\s*(?:OPEN|滑走可(?:能)?)|△",
+        row_text,
+        re.I,
+    ):
+        status = "partial"
+    elif "[IMG:OPEN]" in row_text or re.search(
+        r"全面滑走可|滑走可能|滑走可|オープン|\bOPEN\b|[○◯◎]",
+        row_text,
+        re.I,
+    ):
+        status = "open"
+
+    if not status:
+        return None, ""
+
+    # 萃取乾淨的雪道名稱（移除狀態標記與常見英文狀態詞）
+    name = re.sub(r"\[IMG:(?:OPEN|PARTIAL|CLOSED)\]", "", row_text)
+    name = re.sub(
+        r"\b(?:OPEN|CLOSED|CLOSE)\b|全面滑走可|一部滑走可(?:能)?|滑走可能|滑走不可|滑走可|クローズ|オープン|閉鎖|運休|準備中|[○◯◎△×✕✖]",
+        "",
+        name,
+        flags=re.I,
+    )
+    name = re.sub(r"[\s\|]+", " ", name).strip(" |:：・-")
+    if not name or len(name) < 2:
+        return None, ""
+    return status, name
+
+
+def _tally_course_items(items: list[str]) -> dict[str, Any]:
+    open_cnt = 0
+    partial_cnt = 0
+    closed_cnt = 0
+    open_names: list[str] = []
+    for item in items:
+        st, name = _classify_course_row(item)
+        if not st:
+            continue
+        if st == "open":
+            open_cnt += 1
+            if name not in open_names:
+                open_names.append(name)
+        elif st == "partial":
+            partial_cnt += 1
+            if name not in open_names:
+                open_names.append(f"{name}（部分）")
+        elif st == "closed":
+            closed_cnt += 1
+    return {
+        "open": open_cnt,
+        "partial": partial_cnt,
+        "closed": closed_cnt,
+        "totalFound": open_cnt + partial_cnt + closed_cnt,
+        "openNames": open_names[:8],
+    }
+
+
+def extract_course_counts(
+    text: str,
+    tables: list[list[list[str]]],
+    list_items: list[str],
+    resort: dict[str, Any],
+) -> dict[str, Any]:
+    """雙層級雪道開放數統計：明確數字文字匹配 + 逐條雪道表／清單統計。"""
+    target_total = resort["totalCourses"]
+
+    # 層級 A：明確條數文字匹配
+    ratio_m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})\s*(?:コース|本)", text)
+    if ratio_m:
+        o_num, t_num = int(ratio_m.group(1)), int(ratio_m.group(2))
+        if 0 <= o_num <= t_num <= 80:
+            return {
+                "openCourses": o_num,
+                "partialCourses": 0,
+                "closedCourses": t_num - o_num,
+                "totalCourses": t_num,
+                "openNames": [],
+                "method": "text-ratio",
+            }
+
+    of_m = re.search(r"全\s*(\d{1,2})\s*コース中\s*(\d{1,2})\s*コース", text)
+    if of_m:
+        t_num, o_num = int(of_m.group(1)), int(of_m.group(2))
+        if 0 <= o_num <= t_num <= 80:
+            return {
+                "openCourses": o_num,
+                "partialCourses": 0,
+                "closedCourses": t_num - o_num,
+                "totalCourses": t_num,
+                "openNames": [],
+                "method": "text-of",
+            }
+
+    for pat in (
+        r"(?:滑走可能コース数?|オープンコース数?)\s*[：:｜|]?\s*(\d{1,2})\s*(?:コース|本)?",
+        r"(\d{1,2})\s*(?:コース|本)\s*(?:滑走可能|オープン)",
+    ):
+        m = re.search(pat, text)
+        if m:
+            o_num = int(m.group(1))
+            if 0 <= o_num <= target_total:
+                return {
+                    "openCourses": o_num,
+                    "partialCourses": 0,
+                    "closedCourses": max(0, target_total - o_num),
+                    "totalCourses": target_total,
+                    "openNames": [],
+                    "method": "text-open-count",
+                }
+
+    # 層級 B：逐條雪道表與清單統計，挑選最接近 totalCourses 的群組
+    candidates: list[dict[str, Any]] = []
+    for table in tables:
+        row_texts = [" | ".join(cells) for cells in table]
+        tally = _tally_course_items(row_texts)
+        if 3 <= tally["totalFound"] <= target_total + 15:
+            tally["method"] = "table-rows"
+            candidates.append(tally)
+
+    if list_items:
+        li_tally = _tally_course_items(list_items)
+        if 3 <= li_tally["totalFound"] <= target_total + 15:
+            li_tally["method"] = "list-items"
+            candidates.append(li_tally)
+
+    if candidates:
+        best = min(candidates, key=lambda c: (abs(c["totalFound"] - target_total), -c["totalFound"]))
+        open_courses = min(best["open"] + best["partial"], target_total)
+        return {
+            "openCourses": open_courses,
+            "partialCourses": best["partial"],
+            "closedCourses": best["closed"],
+            "totalCourses": target_total,
+            "openNames": best["openNames"],
+            "method": best["method"],
+        }
+
+    return {
+        "openCourses": None,
+        "partialCourses": 0,
+        "closedCourses": 0,
+        "totalCourses": target_total,
+        "openNames": [],
+        "method": "none",
+    }
+
+
+def parse_surfsnow(
+    text: str,
+    pairs: list[tuple[str, str]],
+    tables: list[list[list[str]]],
+    list_items: list[str],
+    resort: dict[str, Any],
+    current_year: int,
+) -> dict[str, Any]:
     """解析 SURF&SNOW 頁面（結合 DOM 鍵值與純文字備援）。"""
+    course_stats = extract_course_counts(text, tables, list_items, resort)
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業休止|一時休止|クローズ中", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業期間外|今季営業終了", text)),
@@ -426,8 +676,9 @@ def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
         "snowDiffCm": None,
         "snowQuality": "",
         "temperature": "",
-        "openCourses": None,
-        "totalCourses": resort["totalCourses"],
+        "openCourses": course_stats["openCourses"],
+        "totalCourses": course_stats["totalCourses"],
+        "courseStats": course_stats,
         "updatedAt": extract_updated_at(text, current_year),
     }
 
@@ -437,7 +688,6 @@ def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
         if st_m.group(1) in ("オープン前", "準備中"):
             data["isPreSeason"] = True
 
-    # 1. DOM 鍵值對優先
     for k, v in find_pair_values(pairs, re.compile(r"^積雪|積雪(?:深|量)")):
         if re.search(r"前日|差|比", k):
             continue
@@ -464,7 +714,6 @@ def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
             data["temperature"] = f"{t}（SURF&SNOW）"
             break
 
-    # 2. 純文字備援（容忍中間夾雜英文或換行空白）
     if data["snowDepthCm"] is None:
         m = re.search(r"積雪(?:深|量)?[^\n]{0,20}?(\d{1,3})\s*cm", text, re.I)
         if m:
@@ -501,16 +750,19 @@ def parse_surfsnow(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
             if t_m:
                 data["temperature"] = f"{normalize_minus(t_m.group(1))}°C（SURF&SNOW 未分區）"
 
-    ratio_m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})\s*(?:コース|本)", text)
-    if ratio_m:
-        data["openCourses"] = int(ratio_m.group(1))
-        data["totalCourses"] = int(ratio_m.group(2))
-
     return data
 
 
-def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, Any], current_year: int) -> dict[str, Any]:
-    """解析滑雪場官方網站雪況（DOM 鍵值對 + 容忍雙語副標的正規備援）。"""
+def parse_official(
+    text: str,
+    pairs: list[tuple[str, str]],
+    tables: list[list[list[str]]],
+    list_items: list[str],
+    resort: dict[str, Any],
+    current_year: int,
+) -> dict[str, Any]:
+    """解析滑雪場官方網站雪況（DOM 鍵值對 + 逐條雪道統計 + 容忍雙語副標的正規備援）。"""
+    course_stats = extract_course_counts(text, tables, list_items, resort)
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業(?:を)?(?:一時)?休止|臨時休業", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業開始前|COMING SOON|準備中", text, re.I)),
@@ -523,13 +775,13 @@ def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
         "summitTemp": "",
         "baseTemp": "",
         "singleTemp": "",
-        "openCourses": None,
-        "totalCourses": resort["totalCourses"],
+        "openCourses": course_stats["openCourses"],
+        "totalCourses": course_stats["totalCourses"],
+        "courseStats": course_stats,
         "remarks": [],
         "updatedAt": extract_updated_at(text, current_year),
     }
 
-    # 1. DOM 鍵值對優先
     for k, v in find_pair_values(pairs, re.compile(r"山頂|上部|やまびこ|TOP|SUMMIT", re.I)):
         if re.search(r"積雪|SNOW", k, re.I) and not re.search(r"降雪|新雪|SNOWFALL", k, re.I):
             cm = extract_cm_value(v, allow_bare_number=("cm" in k.lower()))
@@ -575,7 +827,6 @@ def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
         elif not data["singleTemp"]:
             data["singleTemp"] = f"{t}（官網未分區）"
 
-    # 2. 純文字容忍雙語副標（如 山頂積雪 SNOW ACCUMULATION 130cm）備援
     if data["summitSnowCm"] is None:
         for pat in (
             r"(?:山頂積雪|山頂[^\n]{0,20}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
@@ -587,13 +838,13 @@ def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
                 break
 
     if data["baseSnowCm"] is None:
-        for pat in (
+        m = re.search(
             r"(?:山麓積雪|山麓[^\n]{0,20}?積雪|下部[^\n]{0,20}?積雪|BASE\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
-        ):
-            m = re.search(pat, text, re.I)
-            if m and 0 <= int(m.group(1)) <= 800:
-                data["baseSnowCm"] = int(m.group(1))
-                break
+            text,
+            re.I,
+        )
+        if m and 0 <= int(m.group(1)) <= 800:
+            data["baseSnowCm"] = int(m.group(1))
 
     if data["summitSnowCm"] is None and data["baseSnowCm"] is None and data["singleSnowCm"] is None:
         m = re.search(r"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION)[^\n]{0,35}?(\d{1,3})\s*cm", text, re.I)
@@ -642,15 +893,6 @@ def parse_official(text: str, pairs: list[tuple[str, str]], resort: dict[str, An
             if -50.0 <= val <= 45.0:
                 data["singleTemp"] = f"{normalize_minus(m.group(1))}°C（官網未分區）"
 
-    ratio_m = re.search(r"(\d{1,2})\s*/\s*(\d{1,2})\s*(?:コース|本)", text)
-    if ratio_m:
-        data["openCourses"] = int(ratio_m.group(1))
-        data["totalCourses"] = int(ratio_m.group(2))
-    else:
-        open_m = re.search(r"滑走可能コース[^\n]{0,20}?(\d{1,2})\s*(?:コース|本)", text)
-        if open_m:
-            data["openCourses"] = int(open_m.group(1))
-
     open_date_m = re.search(
         r"(12月\d{1,2}日[^。\n]{0,12}?オープン予定|12月(?:上旬|中旬|下旬)[^。\n]{0,10}?オープン予定)",
         text,
@@ -681,15 +923,19 @@ def merge_surfsnow_pages(pages: list[dict[str, Any]], resort: dict[str, Any]) ->
         "temperature": "",
         "openCourses": None,
         "totalCourses": resort["totalCourses"],
+        "courseStats": {"openCourses": None, "partialCourses": 0, "closedCourses": 0, "openNames": [], "method": "none"},
         "updatedAt": "",
     }
     for p in pages:
         for key in ("statusText", "snowQuality", "temperature", "updatedAt"):
             if not merged[key] and p[key]:
                 merged[key] = p[key]
-        for key in ("snowDepthCm", "snowDiffCm", "openCourses"):
+        for key in ("snowDepthCm", "snowDiffCm"):
             if merged[key] is None and p[key] is not None:
                 merged[key] = p[key]
+        if merged["openCourses"] is None and p["openCourses"] is not None:
+            merged["openCourses"] = p["openCourses"]
+            merged["courseStats"] = p["courseStats"]
         if p["totalCourses"]:
             merged["totalCourses"] = p["totalCourses"]
     return merged
@@ -699,22 +945,38 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
     """整合官網與 SURF&SNOW 欄位，無更新時不猜測數值。"""
     official_texts: list[str] = []
     official_pairs: list[tuple[str, str]] = []
+    official_tables: list[list[list[str]]] = []
+    official_list_items: list[str] = []
+
     for url in resort["officialUrls"]:
         ok, raw_html = fetch_html(url)
         if ok:
-            txt, prs = parse_html_document(raw_html)
+            txt, prs, tbls, lis = parse_html_document(raw_html)
             official_texts.append(txt)
             official_pairs.extend(prs)
+            official_tables.extend(tbls)
+            official_list_items.extend(lis)
 
     surf_pages: list[dict[str, Any]] = []
     for url in resort["surfSnowUrls"]:
         ok_surf, raw_surf = fetch_html(url)
         if ok_surf:
-            s_txt, s_prs = parse_html_document(raw_surf)
-            surf_pages.append(parse_surfsnow(s_txt, s_prs, resort, current_year))
+            s_txt, s_prs, s_tbls, s_lis = parse_html_document(raw_surf)
+            surf_pages.append(parse_surfsnow(s_txt, s_prs, s_tbls, s_lis, resort, current_year))
 
     surf = merge_surfsnow_pages(surf_pages, resort)
-    off = parse_official("\n".join(official_texts), official_pairs, resort, current_year) if official_texts else None
+    off = (
+        parse_official(
+            "\n".join(official_texts),
+            official_pairs,
+            official_tables,
+            official_list_items,
+            resort,
+            current_year,
+        )
+        if official_texts
+        else None
+    )
 
     print(f"[DEBUG] {resort['id']} off={off}")
     print(f"[DEBUG] {resort['id']} surf={surf}")
@@ -754,40 +1016,68 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
             "surfSnowUrl": primary_surf_url,
         }
 
+    # 先取得逐條／明確統計之雪道數
+    chosen_stats = (
+        off["courseStats"]
+        if (off and off["openCourses"] is not None)
+        else (surf["courseStats"] if (surf and surf["openCourses"] is not None) else {"openCourses": None, "partialCourses": 0, "closedCourses": 0, "openNames": [], "method": "none"})
+    )
+    open_courses: int | None = chosen_stats["openCourses"]
+    partial_courses: int = chosen_stats.get("partialCourses", 0)
+    closed_courses: int = chosen_stats.get("closedCourses", 0)
+    open_names: list[str] = chosen_stats.get("openNames", [])
+
+    # 1. 山頂積雪與 2. 山麓積雪（未分區積雪 > 0 時不重複填入山麓）
+    summit_cm = None
+    summit_note = "查無資料"
+    base_cm = None
+    base_note = "未提供"
+
+    if off and off["summitSnowCm"] is not None:
+        summit_cm = off["summitSnowCm"]
+        summit_note = "官網分區數據"
+    if off and off["baseSnowCm"] is not None:
+        base_cm = off["baseSnowCm"]
+        base_note = "官網分區數據"
+
+    if summit_cm is None and base_cm is None:
+        if off and off["singleSnowCm"] is not None:
+            summit_cm = off["singleSnowCm"]
+            summit_note = "官網（未分區）"
+            if off["singleSnowCm"] == 0:
+                base_cm = 0
+                base_note = "官網（未分區）"
+            else:
+                base_note = "未分區"
+        elif surf and surf["snowDepthCm"] is not None:
+            summit_cm = surf["snowDepthCm"]
+            summit_note = "SURF&SNOW（未分區）"
+            if surf["snowDepthCm"] == 0:
+                base_cm = 0
+                base_note = "SURF&SNOW（未分區）"
+            else:
+                base_note = "未分區"
+
+    # 判定營業狀態：0 條開放或全雪道 CLOSED 不可誤判為「部分開放營業中」
     is_paused = bool((off and off["isPaused"]) or (surf and surf["isPaused"]))
     is_preseason = bool(
         not is_paused
         and (
-            (off and off["isPreSeason"] and (off["openCourses"] is None or off["openCourses"] == 0))
-            or (surf and surf["isPreSeason"] and (not off or off["openCourses"] is None))
+            (off and off["isPreSeason"] and (open_courses is None or open_courses == 0))
+            or (surf and surf["isPreSeason"] and (open_courses is None or open_courses == 0))
         )
     )
+    if not is_paused and not is_preseason and open_courses == 0 and (closed_courses > 0 or summit_cm == 0):
+        if summit_cm == 0 or (off and off["remarks"]):
+            is_preseason = True
+        else:
+            is_paused = True
 
-    # 1. 山頂積雪
-    summit_cm = None
-    summit_note = "未公開" if is_paused else "查無資料"
-    if off and off["summitSnowCm"] is not None:
-        summit_cm = off["summitSnowCm"]
-        summit_note = "官網分區數據"
-    elif off and off["singleSnowCm"] is not None:
-        summit_cm = off["singleSnowCm"]
-        summit_note = "官網（未分區）"
-    elif surf and surf["snowDepthCm"] is not None:
-        summit_cm = surf["snowDepthCm"]
-        summit_note = "SURF&SNOW（未分區）"
-
-    # 2. 山麓積雪
-    base_cm = None
-    base_note = "未公開" if is_paused else "未提供"
-    if off and off["baseSnowCm"] is not None:
-        base_cm = off["baseSnowCm"]
-        base_note = "官網分區數據"
-    elif off and off["singleSnowCm"] is not None:
-        base_cm = off["singleSnowCm"]
-        base_note = "官網（未分區）"
-    elif surf and surf["snowDepthCm"] is not None and not (off and off["summitSnowCm"] is not None):
-        base_cm = surf["snowDepthCm"]
-        base_note = "SURF&SNOW（未分區）"
+    if is_paused:
+        if summit_cm is None:
+            summit_note = "未公開"
+        if base_cm is None and base_note == "未提供":
+            base_note = "未公開"
 
     # 3. 24 小時新雪量
     new_cm = None
@@ -823,39 +1113,36 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
     elif surf and surf["temperature"]:
         temperature = surf["temperature"]
 
-    # 6. 開放雪道 / 全部雪道與狀態
+    # 6. 開放雪道 / 全部雪道與狀態文字
     total_courses = (
         (off and off["totalCourses"])
         or (surf and surf["totalCourses"])
         or resort["totalCourses"]
     )
-    open_courses = None
     if is_paused or is_preseason:
         open_courses = 0
-    elif off and off["openCourses"] is not None:
-        open_courses = off["openCourses"]
-    elif surf and surf["openCourses"] is not None:
-        open_courses = surf["openCourses"]
 
     if is_paused:
         status = "paused"
-        status_label = "營業一時休止中"
+        status_label = "營業一時休止中" if ((off and off["isPaused"]) or (surf and surf["isPaused"])) else "全雪道未開放／閉鎖中"
         course_text = f"0 / {total_courses} 條雪道（暫停開放）"
     elif is_preseason:
         status = "preseason"
-        extra = "；".join(off["remarks"]) if (off and off["remarks"]) else "預計本季開板準備中"
+        extra = "；".join(off["remarks"]) if (off and off["remarks"]) else "全雪道未開放／開板準備中"
         status_label = f"尚未開季（{extra}）"
         course_text = f"0 / {total_courses} 條雪道（全雪道 CLOSED）"
     else:
         status = "open"
         status_label = "營業中" if open_courses == total_courses else "部分開放營業中"
-        course_text = (
-            f"{open_courses} / {total_courses} 條雪道"
-            if open_courses is not None
-            else f"部分開放 / {total_courses} 條雪道"
-        )
+        if open_courses is not None:
+            partial_suffix = f"（含 {partial_courses} 條部分開放）" if partial_courses > 0 else ""
+            course_text = f"{open_courses} / {total_courses} 條雪道開放{partial_suffix}"
+        else:
+            course_text = f"部分開放（官網未提供確切條數 / {total_courses} 條）"
 
     notes_parts = []
+    if open_names:
+        notes_parts.append(f"開放雪道：{'、'.join(open_names)}")
     if off and off["remarks"]:
         notes_parts.append("；".join(off["remarks"]))
     if surf and surf["statusText"] and surf["statusText"] not in "；".join(notes_parts):

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""每日日本五大滑雪場雪況擷取腳本（純 Python 標準函式庫，免安裝第三方套件）。
+"""每日日本五大滑雪場雪況擷取腳本（Playwright 雲端無頭瀏覽器 + urllib 自動回退）。
 
-優先抓取 5 座滑雪場官網並交叉比對 SURF&SNOW（同時解析天氣頁 we.htm 與概覽頁 s.htm），
-結合標準庫 HTML DOM 結構解析器、逐條雪道狀態統計與容忍雙語副標的正規匹配，
-輸出結構化 JSON 至 data/snow_report.json。
+優先透過 Playwright 無頭 Chromium 實際渲染 5 座滑雪場官網與 SURF&SNOW（we.htm + s.htm），
+取得完整 JS 動態渲染後之 DOM 與可見文字；若單頁載入失敗或無 Playwright 環境則自動回退 urllib，
+並結合 DOM 鍵值擷取、逐條／跨行雪道統計與時間窗口日期防呆，輸出 JSON 至 data/snow_report.json。
 """
 
 from __future__ import annotations
@@ -145,10 +145,14 @@ LIFT_EXCLUDE_RE = re.compile(
 )
 COURSE_KEYWORD_RE = re.compile(r"コース|Course|ゲレンデ", re.I)
 TABLE_HEADER_RE = re.compile(r"(?:コース名|ゲレンデ名).*(?:状況|ステータス|状態|難易度)", re.I)
+PURE_STATUS_LINE_RE = re.compile(
+    r"^(?:OPEN|CLOSED|CLOSE|クローズ|オープン|全面滑走可|一部滑走可(?:能)?|滑走可能|滑走不可|滑走可|閉鎖|運休|準備中|[○◯◎△×✕✖])$",
+    re.I,
+)
 
 
 def normalize_text(text: str) -> str:
-    """正規化全形數字、單位與空白符號。"""
+    """正規化全形數字、單位與空白符號（保留換行）。"""
     if not text:
         return ""
     s = html.unescape(text).translate(FULLWIDTH_TRANS)
@@ -157,8 +161,128 @@ def normalize_text(text: str) -> str:
     return s.strip()
 
 
+def normalize_multiline(text: str) -> str:
+    """保留換行結構並正規化每一行。"""
+    if not text:
+        return ""
+    lines = [normalize_text(line) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
 def normalize_minus(val: str) -> str:
     return val.translate(FULLWIDTH_TRANS).replace("+", "").strip()
+
+
+def fetch_html_urllib(url: str) -> tuple[bool, str]:
+    """urllib 備援抓取，自動偵測 UTF-8 / CP932 / EUC-JP 編碼。"""
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "ja,zh-TW;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+            raw = resp.read()
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            encoding = "utf-8"
+            if "shift_jis" in ct or "sjis" in ct or "cp932" in ct:
+                encoding = "cp932"
+            elif "euc-jp" in ct:
+                encoding = "euc-jp"
+            else:
+                head = raw[:2500].decode("ascii", errors="ignore").lower()
+                if "shift_jis" in head or "x-sjis" in head:
+                    encoding = "cp932"
+                elif "euc-jp" in head:
+                    encoding = "euc-jp"
+            return True, raw.decode(encoding, errors="replace")
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        print(f"[WARN] urllib fetch failed for {url}: {exc}")
+        return False, ""
+
+
+class BrowserFetcher:
+    """使用 Playwright 無頭 Chromium 渲染動態網頁；無法啟動或逾時則自動回退 urllib。"""
+
+    def __init__(self) -> None:
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self.engine = "urllib"
+
+    def __enter__(self) -> "BrowserFetcher":
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore
+
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            self._context = self._browser.new_context(
+                locale="ja-JP",
+                timezone_id="Asia/Tokyo",
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 900},
+            )
+            self._context.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in {"font", "media"}
+                else route.continue_(),
+            )
+            self.engine = "playwright"
+            print("[INFO] Engine: playwright (headless Chromium)")
+        except Exception as exc:
+            print(f"[INFO] Playwright unavailable ({exc}); fallback to urllib")
+            self.engine = "urllib"
+            self._cleanup()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._cleanup()
+
+    def _cleanup(self) -> None:
+        for obj in (self._context, self._browser, self._pw):
+            if obj is not None:
+                try:
+                    obj.close() if hasattr(obj, "close") else obj.stop()
+                except Exception:
+                    pass
+        self._context = None
+        self._browser = None
+        self._pw = None
+
+    def fetch(self, url: str) -> tuple[bool, str, str]:
+        """抓取網頁，回傳 (成功否, rendered_html, visible_inner_text)。"""
+        if self._context is not None:
+            page = None
+            try:
+                page = self._context.new_page()
+                page.set_default_timeout(25000)
+                page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(1500)
+                raw_html = page.content()
+                inner_text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+                return True, raw_html, normalize_multiline(inner_text)
+            except Exception as exc:
+                print(f"[WARN] Playwright failed for {url}: {exc}; fallback to urllib")
+            finally:
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+
+        ok, raw_html = fetch_html_urllib(url)
+        return ok, raw_html, ""
 
 
 def detect_status_marker_from_img(alt: str, src: str) -> str:
@@ -210,7 +334,6 @@ class StructuredExtractor(HTMLParser):
         self.tables: list[list[list[str]]] = []
         self.list_items: list[str] = []
 
-        # <dl> 狀態
         self.in_dl = False
         self.in_dt = False
         self.in_dd = False
@@ -218,13 +341,11 @@ class StructuredExtractor(HTMLParser):
         self.cur_dd: list[str] = []
         self.last_dt = ""
 
-        # <table> 狀態
         self.table_stack: list[list[list[tuple[str, str]]]] = []
         self.in_cell = False
         self.cell_tag = ""
         self.cell_buf: list[str] = []
 
-        # <li> 狀態
         self.li_stack: list[list[str]] = []
 
     def _append_token(self, token: str) -> None:
@@ -358,8 +479,7 @@ class StructuredExtractor(HTMLParser):
                             self.pairs.append((k_val, v_val))
 
     def get_plain_text(self) -> str:
-        raw = normalize_text("".join(self.text_chunks))
-        return re.sub(r"\n\s*\n+", "\n", raw).strip()
+        return normalize_multiline("".join(self.text_chunks))
 
 
 def parse_html_document(raw_html: str) -> tuple[str, list[tuple[str, str]], list[list[list[str]]], list[str]]:
@@ -372,42 +492,11 @@ def parse_html_document(raw_html: str) -> tuple[str, list[tuple[str, str]], list
     return parser.get_plain_text(), parser.pairs, parser.tables, parser.list_items
 
 
-def fetch_html(url: str) -> tuple[bool, str]:
-    """讀取網頁並自動偵測 UTF-8 / CP932(Shift_JIS) / EUC-JP 編碼。"""
-    ctx = ssl.create_default_context()
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept-Language": "ja,zh-TW;q=0.9,en;q=0.8",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
-            raw = resp.read()
-            ct = (resp.headers.get("Content-Type") or "").lower()
-            encoding = "utf-8"
-            if "shift_jis" in ct or "sjis" in ct or "cp932" in ct:
-                encoding = "cp932"
-            elif "euc-jp" in ct:
-                encoding = "euc-jp"
-            else:
-                head = raw[:2500].decode("ascii", errors="ignore").lower()
-                if "shift_jis" in head or "x-sjis" in head:
-                    encoding = "cp932"
-                elif "euc-jp" in head:
-                    encoding = "euc-jp"
-            return True, raw.decode(encoding, errors="replace")
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        print(f"[WARN] Fetch failed for {url}: {exc}")
-        return False, ""
-
-
 def find_pair_values(pairs: list[tuple[str, str]], key_pattern: re.Pattern[str]) -> list[tuple[str, str]]:
     """從 DOM 鍵值對中依鍵名正規式搜尋匹配的 (鍵, 值)。"""
     matched: list[tuple[str, str]] = []
     for k, v in pairs:
-        if len(k) <= 50 and key_pattern.search(k):
+        if len(k) <= 55 and key_pattern.search(k):
             matched.append((k, v))
     return matched
 
@@ -465,45 +554,92 @@ def extract_temp_from_value(raw: str) -> str:
     return ""
 
 
-def extract_updated_at(text: str, current_year: int) -> str:
-    """擷取雪況更新時間並排除歷史年份（如 2006）與開季預告日（如 11/28 オープン）。"""
+def _parse_date_candidate(candidate: str, today: datetime.date) -> datetime.date | None:
+    """解析帶年份或無年份（12/8、12月8日）日期字串。"""
+    ym_full = re.match(r"^(20\d{2})[/年.-](\d{1,2})[/月.-](\d{1,2})", candidate)
+    if ym_full:
+        try:
+            return datetime.date(int(ym_full.group(1)), int(ym_full.group(2)), int(ym_full.group(3)))
+        except ValueError:
+            return None
+
+    ym_short = re.match(r"^(\d{1,2})[/月.-](\d{1,2})", candidate)
+    if ym_short:
+        month, day = int(ym_short.group(1)), int(ym_short.group(2))
+        best: datetime.date | None = None
+        best_diff = 99999
+        for yr in (today.year - 1, today.year, today.year + 1):
+            try:
+                d = datetime.date(yr, month, day)
+            except ValueError:
+                continue
+            diff = abs((d - today).days)
+            if diff < best_diff:
+                best_diff = diff
+                best = d
+        return best
+    return None
+
+
+def extract_updated_at(text: str, today: datetime.date) -> str:
+    """擷取雪況更新時間：支援無年份格式，並強制過濾距離今天超過 14 天之歷史日期。"""
+    min_allowed = today - datetime.timedelta(days=14)
+    max_allowed = today + datetime.timedelta(days=1)
+
+    date_core = r"(?:20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?|(?<!\d)\d{1,2}[/月]\d{1,2}日?)"
+    time_tail = r"(?:\s*\d{1,2}[:時]\d{0,2}分?)?"
+
+    # 1. 優先：緊鄰 更新 / 現在 / 時点 / 発表 / 観測 / 更新日時
     priority_patterns = [
-        r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)\s*(?:更新|現在|時点|発表)",
-        r"(?:更新日時?|発表日時?|最終更新)[\s：:|]*(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}[:時]\d{0,2}分?)?)",
-        r"(\d{1,2}月\d{1,2}日(?:\s*\d{1,2}[:時]\d{0,2}分?)?)\s*(?:更新|現在|時点|発表)",
+        rf"({date_core}{time_tail})\s*(?:更新|現在|時点|発表|観測)",
+        rf"(?:更新日時?|発表日時?|最終更新|観測日時?)[\s：:|]*({date_core}{time_tail})",
     ]
+    priority_hits: list[tuple[datetime.date, str]] = []
     for pat in priority_patterns:
         for m in re.finditer(pat, text):
-            candidate = m.group(1).strip()
-            year_m = re.match(r"^(20\d{2})", candidate)
-            if year_m and not (current_year - 1 <= int(year_m.group(1)) <= current_year + 1):
-                continue
-            return candidate
+            raw_str = m.group(1).strip()
+            parsed = _parse_date_candidate(raw_str, today)
+            if parsed and min_allowed <= parsed <= max_allowed:
+                priority_hits.append((parsed, raw_str))
 
-    for m in re.finditer(r"(20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)", text):
-        candidate = m.group(1).strip()
-        year = int(candidate[:4])
-        if not (current_year - 1 <= year <= current_year + 1):
-            continue
+    if priority_hits:
+        priority_hits.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        return priority_hits[0][1]
+
+    # 2. 次優先：距離今天 -7 天 ～ +1 天內，且前後不含開季預告／雪道比率干擾
+    recent_min = today - datetime.timedelta(days=7)
+    secondary_hits: list[tuple[datetime.date, str]] = []
+    for m in re.finditer(rf"({date_core}{time_tail})", text):
+        raw_str = m.group(1).strip()
         ctx_start = max(0, m.start() - 18)
         ctx_end = min(len(text), m.end() + 22)
         context = text[ctx_start:ctx_end]
-        if re.search(r"オープン|営業期間|予定|開始|開板|SEASON", context, re.I):
+        if re.search(r"オープン|営業期間|予定|開始|開板|SEASON|終了|コース|本", context, re.I):
             continue
-        return candidate
+        # 避免誤把 1/12/8 這類斜線片段當日期
+        if m.start() > 0 and text[m.start() - 1] == "/":
+            continue
+        if m.end() < len(text) and text[m.end()] == "/":
+            continue
+        parsed = _parse_date_candidate(raw_str, today)
+        if parsed and recent_min <= parsed <= max_allowed:
+            secondary_hits.append((parsed, raw_str))
+
+    if secondary_hits:
+        secondary_hits.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        return secondary_hits[0][1]
 
     return ""
 
 
 def _classify_course_row(row_text: str) -> tuple[str | None, str]:
-    """判斷單筆表格列或清單項目是否為雪道及其開放狀態（open/partial/closed）。"""
+    """判斷單筆表格列、清單項目或可見行是否為雪道及其開放狀態（open/partial/closed）。"""
     if not row_text or len(row_text) > 160 or TABLE_HEADER_RE.search(row_text):
         return None, ""
     if LIFT_EXCLUDE_RE.search(row_text) and not COURSE_KEYWORD_RE.search(row_text):
         return None, ""
 
     status: str | None = None
-    # 先檢查閉鎖與部分開放，避免「滑走不可」「一部滑走可」被「滑走可」誤抓
     if "[IMG:CLOSED]" in row_text or re.search(
         r"\b(?:CLOSED|CLOSE)\b|クローズ|滑走不可|閉鎖|運休|準備中|[×✕✖]",
         row_text,
@@ -526,7 +662,6 @@ def _classify_course_row(row_text: str) -> tuple[str | None, str]:
     if not status:
         return None, ""
 
-    # 萃取乾淨的雪道名稱（移除狀態標記與常見英文狀態詞）
     name = re.sub(r"\[IMG:(?:OPEN|PARTIAL|CLOSED)\]", "", row_text)
     name = re.sub(
         r"\b(?:OPEN|CLOSED|CLOSE)\b|全面滑走可|一部滑走可(?:能)?|滑走可能|滑走不可|滑走可|クローズ|オープン|閉鎖|運休|準備中|[○◯◎△×✕✖]",
@@ -568,13 +703,40 @@ def _tally_course_items(items: list[str]) -> dict[str, Any]:
     }
 
 
+def _build_multiline_course_candidates(lines: list[str]) -> list[str]:
+    """支援 <div> 排版：將單行項目與『雪道名稱 + 下一行純狀態詞』組合成候選列。"""
+    combined: list[str] = []
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        cur = lines[idx].strip()
+        if not cur:
+            idx += 1
+            continue
+        if idx + 1 < n:
+            nxt = lines[idx + 1].strip()
+            if (
+                2 <= len(cur) <= 45
+                and not PURE_STATUS_LINE_RE.match(cur)
+                and PURE_STATUS_LINE_RE.match(nxt)
+                and not (LIFT_EXCLUDE_RE.search(cur) and not COURSE_KEYWORD_RE.search(cur))
+            ):
+                combined.append(f"{cur} | {nxt}")
+                idx += 2
+                continue
+        combined.append(cur)
+        idx += 1
+    return combined
+
+
 def extract_course_counts(
     text: str,
     tables: list[list[list[str]]],
     list_items: list[str],
+    inner_lines: list[str],
     resort: dict[str, Any],
 ) -> dict[str, Any]:
-    """雙層級雪道開放數統計：明確數字文字匹配 + 逐條雪道表／清單統計。"""
+    """雙層級雪道開放數統計：明確數字文字匹配 + 表格／清單／逐行（含跨 2 行）統計。"""
     target_total = resort["totalCourses"]
 
     # 層級 A：明確條數文字匹配
@@ -621,7 +783,7 @@ def extract_course_counts(
                     "method": "text-open-count",
                 }
 
-    # 層級 B：逐條雪道表與清單統計，挑選最接近 totalCourses 的群組
+    # 層級 B：表格、清單與瀏覽器可見逐行統計
     candidates: list[dict[str, Any]] = []
     for table in tables:
         row_texts = [" | ".join(cells) for cells in table]
@@ -635,6 +797,13 @@ def extract_course_counts(
         if 3 <= li_tally["totalFound"] <= target_total + 15:
             li_tally["method"] = "list-items"
             candidates.append(li_tally)
+
+    if inner_lines:
+        merged_lines = _build_multiline_course_candidates(inner_lines)
+        line_tally = _tally_course_items(merged_lines)
+        if 3 <= line_tally["totalFound"] <= target_total + 15:
+            line_tally["method"] = "inner-lines"
+            candidates.append(line_tally)
 
     if candidates:
         best = min(candidates, key=lambda c: (abs(c["totalFound"] - target_total), -c["totalFound"]))
@@ -663,11 +832,12 @@ def parse_surfsnow(
     pairs: list[tuple[str, str]],
     tables: list[list[list[str]]],
     list_items: list[str],
+    inner_lines: list[str],
     resort: dict[str, Any],
-    current_year: int,
+    today: datetime.date,
 ) -> dict[str, Any]:
-    """解析 SURF&SNOW 頁面（結合 DOM 鍵值與純文字備援）。"""
-    course_stats = extract_course_counts(text, tables, list_items, resort)
+    """解析 SURF&SNOW 頁面（結合 DOM 鍵值與跨行文字備援）。"""
+    course_stats = extract_course_counts(text, tables, list_items, inner_lines, resort)
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業休止|一時休止|クローズ中", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業期間外|今季営業終了", text)),
@@ -679,7 +849,7 @@ def parse_surfsnow(
         "openCourses": course_stats["openCourses"],
         "totalCourses": course_stats["totalCourses"],
         "courseStats": course_stats,
-        "updatedAt": extract_updated_at(text, current_year),
+        "updatedAt": extract_updated_at(text, today),
     }
 
     st_m = re.search(r"(全面滑走可|一部滑走可|一部滑走不可|オープン前|滑走不可|準備中)", text)
@@ -714,16 +884,15 @@ def parse_surfsnow(
             data["temperature"] = f"{t}（SURF&SNOW）"
             break
 
+    gap = r"(?:\n?[^\n]{0,30}){0,2}?"
     if data["snowDepthCm"] is None:
-        m = re.search(r"積雪(?:深|量)?[^\n]{0,20}?(\d{1,3})\s*cm", text, re.I)
-        if m:
-            val = int(m.group(1))
-            if 0 <= val <= 800:
-                data["snowDepthCm"] = val
+        m = re.search(rf"積雪(?:深|量)?{gap}(\d{{1,3}})\s*cm", text, re.I)
+        if m and 0 <= int(m.group(1)) <= 800:
+            data["snowDepthCm"] = int(m.group(1))
 
     if data["snowDiffCm"] is None:
         m = re.search(
-            r"(?:前日の積雪差|前日比|24時間降雪|新雪)[^\n]{0,20}?([+-]?\d{1,3})\s*cm",
+            rf"(?:前日の積雪差|前日比|24時間降雪|新雪){gap}([+-]?\d{{1,3}})\s*cm",
             text,
             re.I,
         )
@@ -731,7 +900,7 @@ def parse_surfsnow(
             data["snowDiffCm"] = int(m.group(1))
 
     if not data["snowQuality"]:
-        m = re.search(r"雪質[^\n]{0,25}", text)
+        m = re.search(r"雪質(?:\n?[^\n]{0,25}){0,2}", text)
         if m:
             data["snowQuality"] = extract_snow_quality(m.group(0))
 
@@ -746,7 +915,7 @@ def parse_surfsnow(
                 f"最高 {normalize_minus(hi_lo.group(1))}°C / 最低 {normalize_minus(hi_lo.group(2))}°C（SURF&SNOW）"
             )
         else:
-            t_m = re.search(r"気温[^\n]{0,20}?([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+            t_m = re.search(rf"気温{gap}([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
             if t_m:
                 data["temperature"] = f"{normalize_minus(t_m.group(1))}°C（SURF&SNOW 未分區）"
 
@@ -758,11 +927,12 @@ def parse_official(
     pairs: list[tuple[str, str]],
     tables: list[list[list[str]]],
     list_items: list[str],
+    inner_lines: list[str],
     resort: dict[str, Any],
-    current_year: int,
+    today: datetime.date,
 ) -> dict[str, Any]:
-    """解析滑雪場官方網站雪況（DOM 鍵值對 + 逐條雪道統計 + 容忍雙語副標的正規備援）。"""
-    course_stats = extract_course_counts(text, tables, list_items, resort)
+    """解析滑雪場官方網站雪況（DOM 鍵值對 + 逐條雪道統計 + 容忍跨行雙語副標的備援）。"""
+    course_stats = extract_course_counts(text, tables, list_items, inner_lines, resort)
     data: dict[str, Any] = {
         "isPaused": bool(re.search(r"営業(?:を)?(?:一時)?休止|臨時休業", text)),
         "isPreSeason": bool(re.search(r"オープン前|営業開始前|COMING SOON|準備中", text, re.I)),
@@ -779,7 +949,7 @@ def parse_official(
         "totalCourses": course_stats["totalCourses"],
         "courseStats": course_stats,
         "remarks": [],
-        "updatedAt": extract_updated_at(text, current_year),
+        "updatedAt": extract_updated_at(text, today),
     }
 
     for k, v in find_pair_values(pairs, re.compile(r"山頂|上部|やまびこ|TOP|SUMMIT", re.I)):
@@ -827,10 +997,11 @@ def parse_official(
         elif not data["singleTemp"]:
             data["singleTemp"] = f"{t}（官網未分區）"
 
+    gap = r"(?:\n?[^\n]{0,35}){0,2}?"
     if data["summitSnowCm"] is None:
         for pat in (
-            r"(?:山頂積雪|山頂[^\n]{0,20}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
-            r"(?:やまびこ(?:エリア|ゲレンデ)?[^\n]{0,30}?積雪)[^\n]{0,30}?(\d{1,3})\s*cm",
+            rf"(?:山頂積雪|山頂[^\n]{{0,20}}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW){gap}(\d{{1,3}})\s*cm",
+            rf"(?:やまびこ(?:エリア|ゲレンデ)?[^\n]{{0,30}}?積雪){gap}(\d{{1,3}})\s*cm",
         ):
             m = re.search(pat, text, re.I)
             if m and 0 <= int(m.group(1)) <= 800:
@@ -839,7 +1010,7 @@ def parse_official(
 
     if data["baseSnowCm"] is None:
         m = re.search(
-            r"(?:山麓積雪|山麓[^\n]{0,20}?積雪|下部[^\n]{0,20}?積雪|BASE\s*SNOW)[^\n]{0,40}?(\d{1,3})\s*cm",
+            rf"(?:山麓積雪|山麓[^\n]{{0,20}}?積雪|下部[^\n]{{0,20}}?積雪|BASE\s*SNOW){gap}(\d{{1,3}})\s*cm",
             text,
             re.I,
         )
@@ -847,15 +1018,15 @@ def parse_official(
             data["baseSnowCm"] = int(m.group(1))
 
     if data["summitSnowCm"] is None and data["baseSnowCm"] is None and data["singleSnowCm"] is None:
-        m = re.search(r"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION)[^\n]{0,35}?(\d{1,3})\s*cm", text, re.I)
+        m = re.search(rf"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION){gap}(\d{{1,3}})\s*cm", text, re.I)
         if m and 0 <= int(m.group(1)) <= 800:
             data["singleSnowCm"] = int(m.group(1))
 
     if data["newSnowCm"] is None:
         for label, pat in (
-            ("昨晩からの降雪", r"(?:昨晩からの降雪|SNOWFALL)[^\n]{0,35}?(\d{1,3})\s*cm"),
-            ("24h 降雪", r"(?:24[hH時間]|降雪\s*\(?24[hH]\)?)[^\n]{0,30}?(\d{1,3})\s*cm"),
-            ("新雪／昨日降雪", r"(?:新雪(?:量)?|昨日降雪|降雪量)[^\n]{0,30}?(\d{1,3})\s*cm"),
+            ("昨晩からの降雪", rf"(?:昨晩からの降雪|SNOWFALL){gap}(\d{{1,3}})\s*cm"),
+            ("24h 降雪", rf"(?:24[hH時間]|降雪\s*\(?24[hH]\)?){gap}(\d{{1,3}})\s*cm"),
+            ("新雪／昨日降雪", rf"(?:新雪(?:量)?|昨日降雪|降雪量){gap}(\d{{1,3}})\s*cm"),
         ):
             m = re.search(pat, text, re.I)
             if m and 0 <= int(m.group(1)) <= 300:
@@ -864,13 +1035,13 @@ def parse_official(
                 break
 
     if not data["snowQuality"]:
-        m = re.search(r"(?:雪質|SNOW\s*CONDITIONS?)[^\n]{0,40}", text, re.I)
+        m = re.search(r"(?:雪質|SNOW\s*CONDITIONS?)(?:\n?[^\n]{0,30}){0,2}", text, re.I)
         if m:
             data["snowQuality"] = extract_snow_quality(m.group(0))
 
     if not data["summitTemp"]:
         m = re.search(
-            r"(?:山頂|上部|やまびこ)[^\n]{0,25}?(?:気温|TEMP(?:ERATURE)?)[^\n]{0,25}?([+-]?\d+(?:\.\d+)?)\s*°C",
+            rf"(?:山頂|上部|やまびこ){gap}(?:気温|TEMP(?:ERATURE)?){gap}([+-]?\d+(?:\.\d+)?)\s*°C",
             text,
             re.I,
         )
@@ -879,7 +1050,7 @@ def parse_official(
 
     if not data["baseTemp"]:
         m = re.search(
-            r"(?:山麓|下部|ベース)[^\n]{0,25}?(?:気温|TEMP(?:ERATURE)?)[^\n]{0,25}?([+-]?\d+(?:\.\d+)?)\s*°C",
+            rf"(?:山麓|下部|ベース){gap}(?:気温|TEMP(?:ERATURE)?){gap}([+-]?\d+(?:\.\d+)?)\s*°C",
             text,
             re.I,
         )
@@ -887,7 +1058,7 @@ def parse_official(
             data["baseTemp"] = f"{normalize_minus(m.group(1))}°C"
 
     if not data["summitTemp"] and not data["baseTemp"] and not data["singleTemp"]:
-        m = re.search(r"(?:気温|TEMPERATURE)[^\n]{0,30}?([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+        m = re.search(rf"(?:気温|TEMPERATURE){gap}([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
         if m:
             val = float(normalize_minus(m.group(1)))
             if -50.0 <= val <= 45.0:
@@ -941,28 +1112,41 @@ def merge_surfsnow_pages(pages: list[dict[str, Any]], resort: dict[str, Any]) ->
     return merged
 
 
-def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, current_year: int) -> dict[str, Any]:
+def collect_resort(
+    resort: dict[str, Any],
+    prev_resort: dict[str, Any] | None,
+    fetcher: BrowserFetcher,
+    today: datetime.date,
+) -> dict[str, Any]:
     """整合官網與 SURF&SNOW 欄位，無更新時不猜測數值。"""
     official_texts: list[str] = []
+    official_inner_lines: list[str] = []
     official_pairs: list[tuple[str, str]] = []
     official_tables: list[list[list[str]]] = []
     official_list_items: list[str] = []
 
     for url in resort["officialUrls"]:
-        ok, raw_html = fetch_html(url)
+        ok, raw_html, inner_text = fetcher.fetch(url)
         if ok:
             txt, prs, tbls, lis = parse_html_document(raw_html)
-            official_texts.append(txt)
+            merged_txt = inner_text if len(inner_text) > len(txt) * 0.5 else txt
+            official_texts.append(merged_txt)
+            if inner_text:
+                official_inner_lines.extend(inner_text.splitlines())
+            else:
+                official_inner_lines.extend(txt.splitlines())
             official_pairs.extend(prs)
             official_tables.extend(tbls)
             official_list_items.extend(lis)
 
     surf_pages: list[dict[str, Any]] = []
     for url in resort["surfSnowUrls"]:
-        ok_surf, raw_surf = fetch_html(url)
+        ok_surf, raw_surf, s_inner = fetcher.fetch(url)
         if ok_surf:
             s_txt, s_prs, s_tbls, s_lis = parse_html_document(raw_surf)
-            surf_pages.append(parse_surfsnow(s_txt, s_prs, s_tbls, s_lis, resort, current_year))
+            s_merged = s_inner if len(s_inner) > len(s_txt) * 0.5 else s_txt
+            s_lines = s_inner.splitlines() if s_inner else s_txt.splitlines()
+            surf_pages.append(parse_surfsnow(s_merged, s_prs, s_tbls, s_lis, s_lines, resort, today))
 
     surf = merge_surfsnow_pages(surf_pages, resort)
     off = (
@@ -971,8 +1155,9 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
             official_pairs,
             official_tables,
             official_list_items,
+            official_inner_lines,
             resort,
-            current_year,
+            today,
         )
         if official_texts
         else None
@@ -1016,7 +1201,6 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
             "surfSnowUrl": primary_surf_url,
         }
 
-    # 先取得逐條／明確統計之雪道數
     chosen_stats = (
         off["courseStats"]
         if (off and off["openCourses"] is not None)
@@ -1175,7 +1359,7 @@ def collect_resort(resort: dict[str, Any], prev_resort: dict[str, Any] | None, c
         "totalCourses": total_courses,
         "courseText": course_text,
         "detailNotes": detail_notes,
-        "updatedAt": " ／ ".join(upd_parts) if upd_parts else datetime.datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d"),
+        "updatedAt": " ／ ".join(upd_parts) if upd_parts else today.strftime("%Y-%m-%d"),
         "officialUrl": resort["officialUrls"][0],
         "officialHomeUrl": resort["officialUrls"][-1],
         "surfSnowUrl": primary_surf_url,
@@ -1197,15 +1381,17 @@ def main() -> None:
             pass
 
     now = datetime.datetime.now(TZ_TAIPEI)
+    today = now.date()
     hhmm = now.strftime("%H:%M")
     is_catchup = now.hour > 8 or (now.hour == 8 and now.minute > 35)
     catchup_note = f"原定 08:30，實際於 {hhmm} 補抓" if is_catchup else ""
 
-    resorts_data = [collect_resort(r, prev_map.get(r["id"]), now.year) for r in RESORTS]
+    with BrowserFetcher() as fetcher:
+        resorts_data = [collect_resort(r, prev_map.get(r["id"]), fetcher, today) for r in RESORTS]
 
     payload = {
         "updatedAtTaipei": now.strftime("%Y-%m-%d %H:%M (UTC+8)"),
-        "updatedDate": now.strftime("%Y-%m-%d"),
+        "updatedDate": today.strftime("%Y-%m-%d"),
         "scheduledTime": "08:30",
         "isCatchup": is_catchup,
         "catchupNote": catchup_note,

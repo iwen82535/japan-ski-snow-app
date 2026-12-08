@@ -582,9 +582,9 @@ def _parse_date_candidate(candidate: str, today: datetime.date) -> datetime.date
 
 
 def extract_updated_at(text: str, today: datetime.date) -> str:
-    """擷取雪況更新時間：支援無年份格式，並強制過濾距離今天超過 14 天之歷史日期。"""
+    """擷取雪況更新時間：支援無年份格式，並強制過濾距離今天超過 14 天或未來預報日期。"""
     min_allowed = today - datetime.timedelta(days=14)
-    max_allowed = today + datetime.timedelta(days=1)
+    max_allowed = today
 
     date_core = r"(?:20\d{2}[/年.-]\d{1,2}[/月.-]\d{1,2}日?|(?<!\d)\d{1,2}[/月]\d{1,2}日?)"
     time_tail = r"(?:\s*\d{1,2}[:時]\d{0,2}分?)?"
@@ -638,6 +638,13 @@ def _classify_course_row(row_text: str) -> tuple[str | None, str]:
         return None, ""
     if LIFT_EXCLUDE_RE.search(row_text) and not COURSE_KEYWORD_RE.search(row_text):
         return None, ""
+    # 排除非雪道之公告、設施與季前預告行（避免「オープン前」「12月上旬オープン予定」被誤算成 1 條開放雪道）
+    if re.search(
+        r"オープン前|オープン予定|オープン日|営業期間|シーズン|お知らせ|ニュース|レストラン|ショップ|チケット|駐車場|バス|凡例|アイコン",
+        row_text,
+        re.I,
+    ):
+        return None, ""
 
     status: str | None = None
     if "[IMG:CLOSED]" in row_text or re.search(
@@ -653,7 +660,7 @@ def _classify_course_row(row_text: str) -> tuple[str | None, str]:
     ):
         status = "partial"
     elif "[IMG:OPEN]" in row_text or re.search(
-        r"全面滑走可|滑走可能|滑走可|オープン|\bOPEN\b|[○◯◎]",
+        r"全面滑走可|滑走可能|滑走可|オープン中|\bOPEN\b|[○◯◎]",
         row_text,
         re.I,
     ):
@@ -1242,20 +1249,25 @@ def collect_resort(
             else:
                 base_note = "未分區"
 
-    # 判定營業狀態：0 條開放或全雪道 CLOSED 不可誤判為「部分開放營業中」
+    # 判定營業狀態：0 條開放、全雪道 CLOSED 或積雪 0 cm 且標示尚未開季時不可誤判為營業中
     is_paused = bool((off and off["isPaused"]) or (surf and surf["isPaused"]))
+    preseason_flagged = bool((off and off["isPreSeason"]) or (surf and surf["isPreSeason"]))
     is_preseason = bool(
         not is_paused
-        and (
-            (off and off["isPreSeason"] and (open_courses is None or open_courses == 0))
-            or (surf and surf["isPreSeason"] and (open_courses is None or open_courses == 0))
-        )
+        and preseason_flagged
+        and (open_courses is None or open_courses == 0 or summit_cm == 0)
     )
+    if not is_paused and not is_preseason and summit_cm == 0 and closed_courses >= 5 and (open_courses is None or open_courses <= 2):
+        is_preseason = True
     if not is_paused and not is_preseason and open_courses == 0 and (closed_courses > 0 or summit_cm == 0):
         if summit_cm == 0 or (off and off["remarks"]):
             is_preseason = True
         else:
             is_paused = True
+
+    if is_paused or is_preseason:
+        open_courses = 0
+        open_names = []
 
     if is_paused:
         if summit_cm is None:

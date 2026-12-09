@@ -1,9 +1,9 @@
 {
-  "updatedAtTaipei": "2026-12-09 08:28 (UTC+8)",
+  "updatedAtTaipei": "2026-12-09 09:52 (UTC+8)",
   "updatedDate": "2026-12-09",
   "scheduledTime": "08:30",
-  "isCatchup": false,
-  "catchupNote": "",
+  "isCatchup": true,
+  "catchupNote": "原定 08:30，實際於 09:52 補抓",
   "resorts": [
     {
       "id": "kamui",
@@ -20,7 +20,7 @@
       "baseNote": "官網（未分區）",
       "newSnowNote": "官網標示「新雪」",
       "snowQuality": "未計測（尚未開季）",
-      "temperature": "-8°C（官網未分區）",
+      "temperature": "-7°C（官網未分區）",
       "openCourses": 0,
       "totalCourses": 26,
       "courseText": "0 / 26 條雪道（全雪道 CLOSED）",
@@ -75,7 +75,7 @@
       "totalCourses": 7,
       "courseText": "7 / 7 條雪道開放（含 3 條部分開放）",
       "detailNotes": "開放雪道：林間コ-ス 初級 12° 8° 1.2km 最大距離3.6Kmのロングコ-ス！、メルヘンコ-ス 初級 12° 8° 2.4km 最大距離3.6Kmのロングコ-ス！、ウッディコ-ス 中級 16° 11° 1.2km パ-クもあり、1枚バ-ンで快適に滑れる斜面！、スイングコ-ス 中級 28° 10° 2.0km 28°の急斜面を滑り降りる爽快さ！（部分）、ファミリ-コ-ス 中級 20° 11° 1.6km コ-ス幅100m以上！ファミリ-でも安心して楽しめます！（部分）、エコ-コ-ス 上級 22° 12° 1.0km 山頂付近の上質なパウダ-スノ-が楽しめる！、初心者・そりコ-ス 初級 - - - 無料のソリ遊びスペ-ス（部分）。SURF&SNOW：一部滑走不可",
-      "updatedAt": "官網 2026年12月09日07時 ／ SURF&SNOW 12/09",
+      "updatedAt": "官網 2026年12月09日10時 ／ SURF&SNOW 12/09",
       "officialUrl": "https://www.sapporo-kokusai.jp/",
       "officialHomeUrl": "https://www.sapporo-kokusai.jp/slopes/",
       "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0602we.htm"
@@ -95,12 +95,12 @@
       "baseNote": "官網（未分區）",
       "newSnowNote": "官網標示「降雪（24H）」",
       "snowQuality": "未計測（尚未開季）",
-      "temperature": "3.6°C（官網未分區）",
+      "temperature": "2.9°C（官網未分區）",
       "openCourses": 0,
       "totalCourses": 32,
       "courseText": "0 / 32 條雪道（全雪道 CLOSED）",
       "detailNotes": "詳細即時公告請點擊下方官網連結確認。",
-      "updatedAt": "官網 12/9 9:20 ／ SURF&SNOW 12/09",
+      "updatedAt": "官網 12/9 10:40 ／ SURF&SNOW 12/09",
       "officialUrl": "https://www.madarao.jp/ski/conditions",
       "officialHomeUrl": "https://www.madarao.jp/ski",
       "surfSnowUrl": "https://surfsnow.jp/guide/htm/r0202we.htm"

@@ -35,8 +35,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/snow_report.json
+          if [ -f apple-touch-icon.png ]; then
+            git add apple-touch-icon.png
+          fi
           if git diff --cached --quiet; then
-            echo "No changes to snow_report.json"
+            echo "No changes to commit"
           else
             TZ=Asia/Taipei git commit -m "chore: update snow report ($(date '+%Y-%m-%d %H:%M'))"
             git push

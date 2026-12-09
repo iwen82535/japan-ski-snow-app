@@ -284,6 +284,38 @@ class BrowserFetcher:
         ok, raw_html = fetch_html_urllib(url)
         return ok, raw_html, ""
 
+    def render_svg_to_png(self, svg_path: Path, png_path: Path, size: int = 512) -> bool:
+        """使用 Playwright Chromium 將本地 SVG 精準轉存為指定尺寸的 PNG（供 iPhone 主畫面圖示使用）。"""
+        if self._browser is None or not svg_path.exists():
+            return False
+        context = None
+        try:
+            svg_markup = svg_path.read_text(encoding="utf-8")
+            html_doc = (
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}"
+                "svg{display:block;width:100%;height:100%;}</style>"
+                f"</head><body>{svg_markup}</body></html>"
+            )
+            context = self._browser.new_context(
+                viewport={"width": size, "height": size},
+                device_scale_factor=1,
+            )
+            page = context.new_page()
+            page.set_content(html_doc, wait_until="load")
+            page.screenshot(path=str(png_path), type="png")
+            print(f"[INFO] Rendered {png_path} ({size}x{size}) from {svg_path.name}")
+            return True
+        except Exception as exc:
+            print(f"[WARN] Failed to render {png_path}: {exc}")
+            return False
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
 
 def detect_status_marker_from_img(alt: str, src: str) -> str:
     """從 <img> 的 alt 或 src 推斷開放狀態標記。"""
@@ -1400,6 +1432,7 @@ def main() -> None:
 
     with BrowserFetcher() as fetcher:
         resorts_data = [collect_resort(r, prev_map.get(r["id"]), fetcher, today) for r in RESORTS]
+        fetcher.render_svg_to_png(root / "icon.svg", root / "apple-touch-icon.png", 512)
 
     payload = {
         "updatedAtTaipei": now.strftime("%Y-%m-%d %H:%M (UTC+8)"),

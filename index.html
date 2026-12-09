@@ -249,61 +249,159 @@
       border: 1px solid #EBE7E1;
       border-radius: 20px;
       box-shadow: 0 3px 12px rgba(24, 24, 27, 0.04);
-      padding: 16px 18px;
+      padding: 15px 16px;
     }
-    .bullet-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
+
+    /* 方案 B：雙核心重點儀表（開放雪道 × 山頂積雪） */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .kpi-box {
+      border-radius: 14px;
+      padding: 11px 12px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      font-size: 15px;
-      line-height: 1.6;
-    }
-    .bullet-item {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-    }
-    .dot-bullet {
-      width: 6px;
-      height: 6px;
-      border-radius: 9999px;
-      background-color: #9E4725;
-      flex-shrink: 0;
-      margin-top: 10px;
-    }
-    .item-body {
+      justify-content: space-between;
+      gap: 6px;
       min-width: 0;
-      flex: 1;
-      color: #1F1F1F;
     }
-    .muted-label { color: #57534E; }
-
-    .pill {
-      display: inline-flex;
+    .kpi-course {
+      background: #FFF7F6;
+      border: 1px solid #F7D8D6;
+    }
+    .kpi-course.zero {
+      background: #F6F5F3;
+      border: 1px solid #E7E3DC;
+    }
+    .kpi-snow {
+      background: #F3F9FF;
+      border: 1px solid #D4E7FA;
+    }
+    .kpi-snow.zero {
+      background: #F6F5F3;
+      border: 1px solid #E7E3DC;
+    }
+    .kpi-top {
+      display: flex;
       align-items: center;
-      padding: 1px 10px;
-      border-radius: 9px;
-      font-size: 14px;
-      font-weight: 700;
-      line-height: 1.45;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .kpi-course .kpi-top { color: #8C4A46; }
+    .kpi-course.zero .kpi-top { color: #78716C; }
+    .kpi-snow .kpi-top { color: #3B6B9A; }
+    .kpi-snow.zero .kpi-top { color: #78716C; }
+    .kpi-pct {
       font-variant-numeric: tabular-nums;
-      vertical-align: baseline;
+      font-weight: 700;
+    }
+    .kpi-pct.full { color: #D63E36; }
+    .kpi-num-row {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 2px;
+      line-height: 1.05;
+      font-variant-numeric: tabular-nums;
+    }
+    .num-open {
+      font-size: 26px;
+      font-weight: 900;
+      color: #D63E36;
+      letter-spacing: -0.02em;
+    }
+    .num-open.zero { color: #6B7280; }
+    .num-open.text-sm { font-size: 17px; }
+    .num-slash {
+      font-size: 16px;
+      font-weight: 700;
+      color: #9CA3AF;
       margin: 0 2px;
     }
-    .pill-blue {
-      background-color: #7BB8F0;
-      color: #0F172A;
+    .num-total {
+      font-size: 19px;
+      font-weight: 800;
+      color: #1A1A1A;
     }
-    .pill-gray {
-      background-color: #EAECEF;
-      color: #1F2937;
+    .num-unit {
+      font-size: 12px;
+      font-weight: 600;
+      color: #57534E;
+      margin-left: 3px;
+    }
+    .num-snow {
+      font-size: 26px;
+      font-weight: 900;
+      color: #1D5FA7;
+      letter-spacing: -0.02em;
+    }
+    .num-snow.zero {
+      font-size: 20px;
+      color: #6B7280;
+    }
+    .num-snow-unit {
+      font-size: 13px;
+      font-weight: 700;
+      color: #3B6B9A;
+      margin-left: 3px;
+    }
+    .kpi-snow.zero .num-snow-unit { color: #78716C; }
+    .kpi-sub {
+      font-size: 11.5px;
+      color: #64748B;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mini-track {
+      height: 5px;
+      border-radius: 9999px;
+      background: #EFEAE4;
+      overflow: hidden;
+    }
+    .mini-fill {
+      height: 100%;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #E45F56, #D63E36);
+      transition: width 0.3s ease;
+    }
+    .mini-fill.full {
+      background: linear-gradient(90deg, #D63E36, #B91C1C);
     }
 
+    .sub-meta-list {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 14px;
+      padding: 0 2px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: #292524;
+    }
+    .sub-meta-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+    }
+    .sub-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 9999px;
+      background-color: #9E4725;
+      display: inline-block;
+      margin-right: 4px;
+      transform: translateY(-1px);
+    }
+    .muted-label { color: #78716C; }
+
     .expand-area {
-      margin-top: 14px;
+      margin-top: 12px;
       padding-top: 10px;
       border-top: 1px solid #F1EDE7;
     }
@@ -315,10 +413,22 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 12.5px;
+      gap: 10px;
+      text-align: left;
+      font-size: 12px;
       font-weight: 600;
       color: #78716C;
       cursor: pointer;
+    }
+    .expand-btn-label {
+      min-width: 0;
+      flex: 1;
+      line-height: 1.45;
+    }
+    .expand-btn-toggle {
+      white-space: nowrap;
+      flex-shrink: 0;
+      color: #57534E;
     }
     .expand-panel {
       margin-top: 10px;
@@ -422,6 +532,7 @@
           <span>排序</span>
           <select id="sortSelect" class="sort-select">
             <option value="default">預設順序</option>
+            <option value="openratio">雪道開放最多</option>
             <option value="snow">山頂積雪最深</option>
             <option value="newsnow">24h 新雪最多</option>
           </select>
@@ -641,7 +752,14 @@
         items = items.filter((r) => favorites.has(r.id));
       }
 
-      if (currentSort === "snow") {
+      if (currentSort === "openratio") {
+        items.sort((a, b) => {
+          const ra = a.openCourses !== null && a.totalCourses ? a.openCourses / a.totalCourses : -1;
+          const rb = b.openCourses !== null && b.totalCourses ? b.openCourses / b.totalCourses : -1;
+          if (rb !== ra) return rb - ra;
+          return (b.openCourses ?? -1) - (a.openCourses ?? -1);
+        });
+      } else if (currentSort === "snow") {
         items.sort((a, b) => (b.summitSnowCm ?? -1) - (a.summitSnowCm ?? -1));
       } else if (currentSort === "newsnow") {
         items.sort((a, b) => (b.newSnowCm ?? -1) - (a.newSnowCm ?? -1));
@@ -698,9 +816,26 @@
         .map((r) => {
           const isFav = favorites.has(r.id);
           const isExpanded = expandedSet.has(r.id);
-          const newSnowPill = renderPill(r.newSnowCm, r.newSnowNote || "未提供");
-          const summitPill = renderPill(r.summitSnowCm, r.summitNote || "未公開");
-          const basePill = renderPill(r.baseSnowCm, r.baseNote || "未提供");
+          const hasOpenNum = r.openCourses !== null && r.openCourses !== undefined;
+          const totalNum = r.totalCourses || 0;
+          const openNum = hasOpenNum ? r.openCourses : null;
+          const pct = hasOpenNum && totalNum > 0 ? Math.min(100, Math.round((openNum / totalNum) * 100)) : 0;
+          const isZeroCourse = !hasOpenNum || openNum <= 0;
+          const isFullOpen = hasOpenNum && totalNum > 0 && openNum >= totalNum;
+
+          const hasSummit = r.summitSnowCm !== null && r.summitSnowCm !== undefined;
+          const isZeroSnow = !hasSummit || r.summitSnowCm <= 0;
+          const newSnowLabel =
+            r.newSnowCm !== null && r.newSnowCm !== undefined
+              ? `新雪 ${r.newSnowCm} cm`
+              : `新雪 ${r.newSnowNote === "未公開" ? "未公開" : "未提供"}`;
+          const baseLabel =
+            r.baseSnowCm !== null && r.baseSnowCm !== undefined
+              ? `山麓：${r.baseSnowCm} cm`
+              : `山麓：${r.baseNote || "未提供"}`;
+
+          const partialMatch = String(r.courseText || "").match(/（含\s*\d+\s*條部分開放）/);
+          const partialNote = partialMatch ? partialMatch[0] : "";
 
           return `
             <section>
@@ -735,35 +870,59 @@
               </div>
 
               <div class="info-card">
-                <ul class="bullet-list">
-                  <li class="bullet-item">
-                    <span class="dot-bullet"></span>
-                    <div class="item-body">
-                      <strong>${escapeHtml(r.statusLabel)}</strong>
-                      <span class="muted-label"> · </span>
-                      <span>${escapeHtml(r.courseText)}</span>
+                <!-- 雙核心重點儀表：左開放雪道（紅粗／黑粗＋進度條），右山頂積雪（藍大字） -->
+                <div class="kpi-grid">
+                  <div class="kpi-box kpi-course ${isZeroCourse ? "zero" : ""}">
+                    <div class="kpi-top">
+                      <span>開放雪道</span>
+                      <span class="kpi-pct ${isFullOpen ? "full" : ""}">${hasOpenNum ? `${pct}%` : "部分開放"}</span>
                     </div>
-                  </li>
+                    <div class="kpi-num-row">
+                      ${
+                        hasOpenNum
+                          ? `<span class="num-open ${openNum <= 0 ? "zero" : ""}">${openNum}</span><span class="num-slash">/</span><span class="num-total">${totalNum}</span><span class="num-unit">條</span>`
+                          : `<span class="num-open text-sm">部分</span><span class="num-slash">/</span><span class="num-total">${totalNum}</span><span class="num-unit">條</span>`
+                      }
+                    </div>
+                    <div class="mini-track">
+                      <div class="mini-fill ${isFullOpen ? "full" : ""}" style="width:${hasOpenNum ? pct : 30}%"></div>
+                    </div>
+                  </div>
 
-                  <li class="bullet-item">
-                    <span class="dot-bullet"></span>
-                    <div class="item-body">
-                      <span class="muted-label">24h 新雪：</span>${newSnowPill}<span class="muted-label"> · 雪質：</span><strong>${escapeHtml(r.snowQuality)}</strong>
+                  <div class="kpi-box kpi-snow ${isZeroSnow ? "zero" : ""}">
+                    <div class="kpi-top">
+                      <span>山頂積雪</span>
+                      <span>${escapeHtml(newSnowLabel)}</span>
                     </div>
-                  </li>
+                    <div class="kpi-num-row">
+                      ${
+                        hasSummit
+                          ? `<span class="num-snow ${r.summitSnowCm <= 0 ? "zero" : ""}">${r.summitSnowCm}</span><span class="num-snow-unit">cm</span>`
+                          : `<span class="num-snow zero">${escapeHtml(r.summitNote || "未公開")}</span>`
+                      }
+                    </div>
+                    <div class="kpi-sub">${escapeHtml(baseLabel)}</div>
+                  </div>
+                </div>
 
-                  <li class="bullet-item">
-                    <span class="dot-bullet"></span>
-                    <div class="item-body">
-                      <span class="muted-label">積雪：山頂 </span>${summitPill}<span class="muted-label"> · 山麓 </span>${basePill}<span class="muted-label"> · 氣溫：</span><strong>${escapeHtml(r.temperature)}</strong>
-                    </div>
-                  </li>
-                </ul>
+                <!-- 精簡次要資訊列 -->
+                <div class="sub-meta-list">
+                  <span class="sub-meta-item">
+                    <span class="sub-dot"></span>
+                    <strong>${escapeHtml(r.statusLabel)}${escapeHtml(partialNote)}</strong>
+                  </span>
+                  <span class="sub-meta-item">
+                    <span class="muted-label">雪質：</span><strong>${escapeHtml(r.snowQuality)}</strong>
+                  </span>
+                  <span class="sub-meta-item">
+                    <span class="muted-label">氣溫：</span><strong>${escapeHtml(r.temperature)}</strong>
+                  </span>
+                </div>
 
                 <div class="expand-area">
                   <button type="button" data-expand="${escapeHtml(r.id)}" class="expand-btn">
-                    <span>雪道細節與資料來源（更新：${escapeHtml(r.updatedAt)}）</span>
-                    <span>${isExpanded ? "收合 ▴" : "展開 ▾"}</span>
+                    <span class="expand-btn-label">雪道細節與資料來源（更新：${escapeHtml(r.updatedAt)}）</span>
+                    <span class="expand-btn-toggle">${isExpanded ? "收合 ▴" : "展開 ▾"}</span>
                   </button>
                   ${
                     isExpanded

@@ -1,9 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#FBF9F6"/>
-  <rect x="28" y="28" width="456" height="456" rx="92" fill="#FFFFFF" stroke="#E8E4DF" stroke-width="8"/>
-  <path d="M96 364L208 186L284 294L336 226L416 364H96Z" fill="#7BB8F0"/>
-  <path d="M208 186L164 256L194 246L216 266L242 246L252 252L208 186Z" fill="#FFFFFF"/>
-  <path d="M336 226L308 264L328 258L344 270L360 258L336 226Z" fill="#FFFFFF"/>
-  <circle cx="364" cy="146" r="24" fill="#EAEFF9" stroke="#546BB8" stroke-width="6"/>
-  <circle cx="152" cy="156" r="10" fill="#9E4725"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="sky2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#CBE4FA"/>
+      <stop offset="55%" stop-color="#EAF4FC"/>
+      <stop offset="100%" stop-color="#FDF8EF"/>
+    </linearGradient>
+    <linearGradient id="slope2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCECF9"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#sky2)"/>
+  <path d="M-20 356 L124 226 L236 322 L386 196 L532 332 L532 512 L-20 512 Z" fill="#A9CAE6"/>
+  <path d="M124 226 L86 262 L114 256 L132 272 L156 254 Z" fill="#FFFFFF"/>
+  <path d="M386 196 L338 242 L370 236 L390 256 L422 230 Z" fill="#FFFFFF"/>
+  <line x1="-10" y1="158" x2="522" y2="62" stroke="#475569" stroke-width="8" stroke-linecap="round"/>
+  <rect x="249" y="102" width="14" height="58" rx="6" fill="#475569"/>
+  <circle cx="256" cy="108" r="14" fill="#334155"/>
+  <path d="M226 164 Q256 146 286 164" fill="none" stroke="#475569" stroke-width="10" stroke-linecap="round"/>
+  <g>
+    <rect x="158" y="164" width="196" height="164" rx="36" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="4"/>
+    <path d="M158 256 L354 256 L354 292 Q354 328 318 328 L194 328 Q158 328 158 292 Z" fill="#DD594B"/>
+    <rect x="158" y="246" width="196" height="16" fill="#C84639"/>
+    <rect x="180" y="186" width="68" height="52" rx="14" fill="#6BAEE8"/>
+    <rect x="264" y="186" width="68" height="52" rx="14" fill="#6BAEE8"/>
+    <path d="M192 228 L216 196 L228 196 L204 228 Z" fill="#FFFFFF" opacity="0.45"/>
+    <path d="M276 228 L300 196 L312 196 L288 228 Z" fill="#FFFFFF" opacity="0.45"/>
+    <rect x="210" y="284" width="92" height="14" rx="7" fill="#FCECE9"/>
+  </g>
+  <path d="M-12 396 Q146 350 288 398 T526 376 L526 520 L-12 520 Z" fill="url(#slope2)"/>
+  <g fill="#4F7972">
+    <path d="M84 358 L58 408 L110 408 Z"/>
+    <path d="M84 384 L50 442 L118 442 Z"/>
+    <path d="M432 348 L404 402 L460 402 Z"/>
+    <path d="M432 378 L396 440 L468 440 Z"/>
+  </g>
+  <g fill="#FFFFFF" opacity="0.95">
+    <circle cx="96" cy="96" r="8"/>
+    <circle cx="428" cy="134" r="7"/>
+    <circle cx="72" cy="238" r="6"/>
+    <circle cx="446" cy="252" r="8"/>
+    <circle cx="146" cy="346" r="5"/>
+    <circle cx="378" cy="356" r="6"/>
+  </g>
 </svg>

@@ -1,6 +1,6 @@
 {
   "name": "日本五大滑雪場每日雪況",
-  "short_name": "日本雪況",
+  "short_name": "雪場概況",
   "description": "每日 08:30 (UTC+8) 自動更新神居、富良野、札幌國際、斑尾高原與野澤溫泉雪況的手機 App 互動網頁。",
   "start_url": "./index.html",
   "scope": "./",
@@ -10,10 +10,16 @@
   "orientation": "portrait",
   "icons": [
     {
+      "src": "./apple-touch-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
       "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

@@ -1,8 +1,9 @@
-const CACHE_NAME = "jp-ski-snow-v1";
+const CACHE_NAME = "jp-ski-snow-v2";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
+  "./apple-touch-icon.png",
   "./icon.svg"
 ];
 
@@ -29,6 +30,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
+  // 雪況 JSON 永遠優先走網路（Network-First），離線時再讀取最後快取
   if (url.pathname.endsWith("snow_report.json")) {
     event.respondWith(
       fetch(event.request)
@@ -42,6 +44,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // 頁面與靜態資源同樣優先取得最新網路版，離線時自動回退快取
   event.respondWith(
     fetch(event.request)
       .then((res) => {

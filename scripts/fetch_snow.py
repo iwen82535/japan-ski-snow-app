@@ -923,15 +923,15 @@ def parse_surfsnow(
             data["temperature"] = f"{t}（SURF&SNOW）"
             break
 
-    gap = r"(?:\n?[^\n]{0,30}){0,2}?"
+    gap = r"(?:\n?[^\n]{0,30}?){0,2}?"
     if data["snowDepthCm"] is None:
-        m = re.search(rf"積雪(?:深|量)?{gap}(\d{{1,3}})\s*cm", text, re.I)
+        m = re.search(rf"積雪(?:深|量)?{gap}(?<!\d)(\d{{1,3}})\s*cm", text, re.I)
         if m and 0 <= int(m.group(1)) <= 800:
             data["snowDepthCm"] = int(m.group(1))
 
     if data["snowDiffCm"] is None:
         m = re.search(
-            rf"(?:前日の積雪差|前日比|24時間降雪|新雪){gap}([+-]?\d{{1,3}})\s*cm",
+            rf"(?:前日の積雪差|前日比|24時間降雪|新雪){gap}(?<![\d+-])([+-]?\d{{1,3}})\s*cm",
             text,
             re.I,
         )
@@ -954,7 +954,7 @@ def parse_surfsnow(
                 f"最高 {normalize_minus(hi_lo.group(1))}°C / 最低 {normalize_minus(hi_lo.group(2))}°C（SURF&SNOW）"
             )
         else:
-            t_m = re.search(rf"気温{gap}([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+            t_m = re.search(rf"気温{gap}(?<![\d+-])([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
             if t_m:
                 data["temperature"] = f"{normalize_minus(t_m.group(1))}°C（SURF&SNOW 未分區）"
 
@@ -1036,11 +1036,11 @@ def parse_official(
         elif not data["singleTemp"]:
             data["singleTemp"] = f"{t}（官網未分區）"
 
-    gap = r"(?:\n?[^\n]{0,35}){0,2}?"
+    gap = r"(?:\n?[^\n]{0,35}?){0,2}?"
     if data["summitSnowCm"] is None:
         for pat in (
-            rf"(?:山頂積雪|山頂[^\n]{{0,20}}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW){gap}(\d{{1,3}})\s*cm",
-            rf"(?:やまびこ(?:エリア|ゲレンデ)?[^\n]{{0,30}}?積雪){gap}(\d{{1,3}})\s*cm",
+            rf"(?:山頂積雪|山頂[^\n]{{0,20}}?積雪|TOP\s*SNOW|SUMMIT\s*SNOW){gap}(?<!\d)(\d{{1,3}})\s*cm",
+            rf"(?:やまびこ(?:エリア|ゲレンデ)?[^\n]{{0,30}}?積雪){gap}(?<!\d)(\d{{1,3}})\s*cm",
         ):
             m = re.search(pat, text, re.I)
             if m and 0 <= int(m.group(1)) <= 800:
@@ -1049,7 +1049,7 @@ def parse_official(
 
     if data["baseSnowCm"] is None:
         m = re.search(
-            rf"(?:山麓積雪|山麓[^\n]{{0,20}}?積雪|下部[^\n]{{0,20}}?積雪|BASE\s*SNOW){gap}(\d{{1,3}})\s*cm",
+            rf"(?:山麓積雪|山麓[^\n]{{0,20}}?積雪|下部[^\n]{{0,20}}?積雪|BASE\s*SNOW){gap}(?<!\d)(\d{{1,3}})\s*cm",
             text,
             re.I,
         )
@@ -1057,15 +1057,15 @@ def parse_official(
             data["baseSnowCm"] = int(m.group(1))
 
     if data["summitSnowCm"] is None and data["baseSnowCm"] is None and data["singleSnowCm"] is None:
-        m = re.search(rf"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION){gap}(\d{{1,3}})\s*cm", text, re.I)
+        m = re.search(rf"(?:積雪(?:量|深)?|SNOW\s*ACCUMULATION){gap}(?<!\d)(\d{{1,3}})\s*cm", text, re.I)
         if m and 0 <= int(m.group(1)) <= 800:
             data["singleSnowCm"] = int(m.group(1))
 
     if data["newSnowCm"] is None:
         for label, pat in (
-            ("昨晩からの降雪", rf"(?:昨晩からの降雪|SNOWFALL){gap}(\d{{1,3}})\s*cm"),
-            ("24h 降雪", rf"(?:24[hH時間]|降雪\s*\(?24[hH]\)?){gap}(\d{{1,3}})\s*cm"),
-            ("新雪／昨日降雪", rf"(?:新雪(?:量)?|昨日降雪|降雪量){gap}(\d{{1,3}})\s*cm"),
+            ("昨晩からの降雪", rf"(?:昨晩からの降雪|SNOWFALL){gap}(?<!\d)(\d{{1,3}})\s*cm"),
+            ("24h 降雪", rf"(?:24[hH時間]|降雪\s*\(?24[hH]\)?){gap}(?<!\d)(\d{{1,3}})\s*cm"),
+            ("新雪／昨日降雪", rf"(?:新雪(?:量)?|昨日降雪|降雪量){gap}(?<!\d)(\d{{1,3}})\s*cm"),
         ):
             m = re.search(pat, text, re.I)
             if m and 0 <= int(m.group(1)) <= 300:
@@ -1080,7 +1080,7 @@ def parse_official(
 
     if not data["summitTemp"]:
         m = re.search(
-            rf"(?:山頂|上部|やまびこ){gap}(?:気温|TEMP(?:ERATURE)?){gap}([+-]?\d+(?:\.\d+)?)\s*°C",
+            rf"(?:山頂|上部|やまびこ){gap}(?:気温|TEMP(?:ERATURE)?){gap}(?<![\d+-])([+-]?\d+(?:\.\d+)?)\s*°C",
             text,
             re.I,
         )
@@ -1089,7 +1089,7 @@ def parse_official(
 
     if not data["baseTemp"]:
         m = re.search(
-            rf"(?:山麓|下部|ベース){gap}(?:気温|TEMP(?:ERATURE)?){gap}([+-]?\d+(?:\.\d+)?)\s*°C",
+            rf"(?:山麓|下部|ベース){gap}(?:気温|TEMP(?:ERATURE)?){gap}(?<![\d+-])([+-]?\d+(?:\.\d+)?)\s*°C",
             text,
             re.I,
         )
@@ -1097,7 +1097,7 @@ def parse_official(
             data["baseTemp"] = f"{normalize_minus(m.group(1))}°C"
 
     if not data["summitTemp"] and not data["baseTemp"] and not data["singleTemp"]:
-        m = re.search(rf"(?:気温|TEMPERATURE){gap}([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
+        m = re.search(rf"(?:気温|TEMPERATURE){gap}(?<![\d+-])([+-]?\d+(?:\.\d+)?)\s*°C", text, re.I)
         if m:
             val = float(normalize_minus(m.group(1)))
             if -50.0 <= val <= 45.0:
